@@ -1,0 +1,332 @@
+/// Comprehensive PEP 508 dependency requirement, environment marker AST/evaluator,
+/// `MarkerEnvironment` presets/builder, and `requirements.txt` parser tests
+/// (ported from PEP 508 official examples and `uv-pep508/src/{lib,marker/tree}.rs`).
+namespace pep440_pep508
+
+test "PEP 508 official requirement examples and canonical formatting" {
+    let r1: Requirement = Requirement.parse(
+        "requests [security, tests] >= 2.8.1, == 2.8.* ; python_version < \"3.12\" and sys_platform == \"linux\""
+    )?
+    assert r1.name.as_str() == "requests"
+    assert r1.extras.len() == 2u64
+    assert r1.extras[0u64].as_str() == "security"
+    assert r1.extras[1u64].as_str() == "tests"
+    assert r1.matches_version(Version.parse("2.8.4")?)
+    assert !r1.matches_version(Version.parse("2.8.0")?)
+    assert !r1.matches_version(Version.parse("2.9.0")?)
+    assert r1.marker.is_some()
+
+    let linux_311: MarkerEnvironment = MarkerEnvironment.linux_x86_64_py312()
+        .with_python_version("3.11")?
+        .with_python_full_version("3.11.9")?
+    let linux_312: MarkerEnvironment = MarkerEnvironment.linux_x86_64_py312()
+    let macos_311: MarkerEnvironment = MarkerEnvironment.macos_arm64_py312()
+        .with_python_version("3.11")?
+    let no_extras: Vec<str> = []
+    assert r1.evaluate_markers(linux_311, no_extras.view_of())
+    assert !r1.evaluate_markers(linux_312, no_extras.view_of())
+    assert !r1.evaluate_markers(macos_311, no_extras.view_of())
+
+    // Official PEP 508 grammar examples
+    let examples: [str; 17] = [
+        "A",
+        "A.B-C_D",
+        "aa",
+        "name",
+        "name<=1",
+        "name>=3",
+        "name>=3,<2",
+        "name@http://foo.com",
+        "name [fred,bar] @ http://foo.com ; python_version=='2.7'",
+        "name[quux, strange];python_version<'2.7' and platform_version=='2'",
+        "name; os_name=='a' or os_name=='b'",
+        "name; os_name=='a' and os_name=='b' or os_name=='c'",
+        "name; os_name=='a' and (os_name=='b' or os_name=='c')",
+        "name; os_name=='a' or os_name=='b' and os_name=='c'",
+        "name; (os_name=='a' or os_name=='b') and os_name=='c'",
+        "numpy ( >=1.19, <2.0 )",
+        "numpy(>=1.19,<2.0,)",
+    ]
+    for i in 0u64..17u64 {
+        let parsed: Requirement = Requirement.parse(examples[i])?
+        // Canonical string re-parses identically!
+        let reparsed: Requirement = Requirement.parse(parsed.to_str())?
+        assert reparsed == parsed
+    }
+
+    // PEP 503 normalization inside Requirement name & extras
+    let norm_req: Requirement = Requirement.parse("Django_Rest.Framework[My_Extra, Other.Extra] >= 3.14")?
+    assert norm_req.name.as_str() == "django-rest-framework"
+    assert norm_req.extras[0u64].as_str() == "my-extra"
+    assert norm_req.extras[1u64].as_str() == "other-extra"
+    assert norm_req.to_str() == "django-rest-framework[my-extra,other-extra]>=3.14"
+
+    // Empty extras and trailing commas
+    assert Requirement.parse("black[]")?.extras.is_empty()
+    assert Requirement.parse("black[  ]")?.extras.is_empty()
+    assert Requirement.parse("  numpy  ")?.name.as_str() == "numpy"
+    let r_trail: Requirement = Requirement.parse("numpy >=1.19, <2.0, ; python_version < '3.13'")?
+    assert r_trail.to_str() == "numpy>=1.19,<2.0 ; python_version < '3.13'"
+}
+
+test "PEP 508 direct URL requirements (@)" {
+    let pip_req: Requirement = Requirement.parse(
+        "pip @ https://github.com/pypa/pip/archive/1.3.1.zip#sha1=da9234ee9982d4bbb3c72346a6de940a148ea686"
+    )?
+    assert pip_req.name.as_str() == "pip"
+    assert pip_req.extras.is_empty()
+    assert pip_req.version_or_url == .Some(.Url("https://github.com/pypa/pip/archive/1.3.1.zip#sha1=da9234ee9982d4bbb3c72346a6de940a148ea686"))
+    assert pip_req.marker.is_none()
+    assert !pip_req.matches_version(Version.parse("1.3.1")?)
+
+    let url_marker: Requirement = Requirement.parse(
+        "pkg[fast] @ https://example.com/pkg-1.0.whl ; python_version >= \"3.10\" and sys_platform == \"darwin\""
+    )?
+    assert url_marker.name.as_str() == "pkg"
+    assert url_marker.extras.len() == 1u64
+    assert url_marker.extras[0u64].as_str() == "fast"
+    assert url_marker.version_or_url == .Some(.Url("https://example.com/pkg-1.0.whl"))
+    let no_extras: Vec<str> = []
+    assert url_marker.evaluate_markers(MarkerEnvironment.macos_arm64_py312(), no_extras.view_of())
+    assert !url_marker.evaluate_markers(MarkerEnvironment.linux_x86_64_py312(), no_extras.view_of())
+
+    let git_req: Requirement = Requirement.parse(
+        "mylib @ git+https://github.com/org/mylib.git@v1.0#egg=mylib"
+    )?
+    assert git_req.version_or_url == .Some(.Url("git+https://github.com/org/mylib.git@v1.0#egg=mylib"))
+
+    let file_req: Requirement = Requirement.parse(
+        "wheel @ file:///Users/dev/wheel-0.42.0.whl#hash=somehash"
+    )?
+    assert file_req.version_or_url == .Some(.Url("file:///Users/dev/wheel-0.42.0.whl#hash=somehash"))
+}
+
+test "PEP 508 version-aware marker evaluation ('3.10' > '3.9') and presets" {
+    let linux: MarkerEnvironment = MarkerEnvironment.linux_x86_64_py312()
+    let macos: MarkerEnvironment = MarkerEnvironment.macos_arm64_py312()
+    let windows: MarkerEnvironment = MarkerEnvironment.windows_x86_64_py312()
+    let py310: MarkerEnvironment = linux
+        .with_python_version("3.10")?
+        .with_python_full_version("3.10.14")?
+        .with_implementation_version("3.10.14")?
+    let py39: MarkerEnvironment = linux
+        .with_python_version("3.9")?
+        .with_python_full_version("3.9.19")?
+        .with_implementation_version("3.9.19")?
+    let no_extras: Vec<str> = []
+
+    // Crucial PEP 508 check: "3.10" > "3.9" (lexicographic string comparison would fail!)
+    let gt39: MarkerTree = MarkerTree.parse("python_version > '3.9'")?
+    let ge310: MarkerTree = MarkerTree.parse("python_version >= '3.10'")?
+    let lt310: MarkerTree = MarkerTree.parse("python_version < '3.10'")?
+    assert gt39.evaluate(py310, no_extras.view_of())
+    assert !gt39.evaluate(py39, no_extras.view_of())
+    assert ge310.evaluate(py310, no_extras.view_of())
+    assert ge310.evaluate(linux, no_extras.view_of())
+    assert !ge310.evaluate(py39, no_extras.view_of())
+    assert lt310.evaluate(py39, no_extras.view_of())
+    assert !lt310.evaluate(py310, no_extras.view_of())
+
+    // Inverted operands
+    assert MarkerTree.parse("'3.9' < python_version")?.evaluate(py310, no_extras.view_of())
+    assert !MarkerTree.parse("'3.9' > python_version")?.evaluate(py310, no_extras.view_of())
+    assert MarkerTree.parse("'3.12' == python_version")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("'4.0' >= python_version")?.evaluate(linux, no_extras.view_of())
+
+    // Wildcard, tilde-equal, and arbitrary-equal on version markers
+    assert MarkerTree.parse("python_version == '3.12.*'")?.evaluate(linux, no_extras.view_of())
+    assert !MarkerTree.parse("python_version == '3.11.*'")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("python_version ~= '3.10'")?.evaluate(linux, no_extras.view_of())
+    assert !MarkerTree.parse("python_version ~= '2.7'")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("python_full_version >= '3.10.14'")?.evaluate(py310, no_extras.view_of())
+    assert MarkerTree.parse("implementation_version == '3.12.0'")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("python_version === '3.12'")?.evaluate(linux, no_extras.view_of())
+
+    // Platform presets
+    assert MarkerTree.parse("os_name == 'posix' and sys_platform == 'linux' and platform_machine == 'x86_64' and platform_system == 'Linux'")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("os_name == 'posix' and sys_platform == 'darwin' and platform_machine == 'arm64' and platform_system == 'Darwin'")?.evaluate(macos, no_extras.view_of())
+    assert MarkerTree.parse("os_name == 'nt' and sys_platform == 'win32' and platform_machine == 'AMD64' and platform_system == 'Windows'")?.evaluate(windows, no_extras.view_of())
+    assert MarkerTree.parse("platform_python_implementation == 'CPython' and implementation_name == 'cpython'")?.evaluate(linux, no_extras.view_of())
+
+    // Custom MarkerEnvironmentBuilder
+    let custom: MarkerEnvironment = (MarkerEnvironmentBuilder {
+        os_name: "posix",
+        sys_platform: "linux",
+        platform_machine: "aarch64",
+        platform_python_implementation: "PyPy",
+        platform_release: "6.1.0",
+        platform_system: "Linux",
+        platform_version: "vendor's build",
+        python_version: "3.11",
+        python_full_version: "3.11.6",
+        implementation_name: "pypy",
+        implementation_version: "7.3.15",
+    }).build()?
+    assert MarkerTree.parse("implementation_name == 'pypy' and platform_machine == 'aarch64'")?.evaluate(custom, no_extras.view_of())
+    assert MarkerTree.parse("platform_version == \"vendor's build\" and \"vendor's\" in platform_version")?.evaluate(custom, no_extras.view_of())
+}
+
+test "PEP 508 markers: in/not in, extras, precedence (and > or), deprecated names, no-space syntax" {
+    let linux: MarkerEnvironment = MarkerEnvironment.linux_x86_64_py312()
+    let py27: MarkerEnvironment = linux
+        .with_python_version("2.7")?
+        .with_python_full_version("2.7.18")?
+        .with_implementation_version("2.7.18")?
+    let no_extras: Vec<str> = []
+
+    // Version `in` / `not in` (ported from uv-pep508 test_version_in_evaluation)
+    assert MarkerTree.parse("python_version in '2.7 3.2 3.3'")?.evaluate(py27, no_extras.view_of())
+    assert !MarkerTree.parse("python_version in '2.7 3.2 3.3'")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("python_version not in '2.7 3.2 3.3'")?.evaluate(linux, no_extras.view_of())
+    assert !MarkerTree.parse("python_version not in '2.7 3.12'")?.evaluate(linux, no_extras.view_of())
+    // Version-aware: "3.1" must NOT match "3.10 3.11 3.12"!
+    let py31: MarkerEnvironment = linux.with_python_version("3.1")?
+    assert !MarkerTree.parse("python_version in '3.10 3.11 3.12'")?.evaluate(py31, no_extras.view_of())
+
+    // String `in` / `not in`
+    assert MarkerTree.parse("'linux' in sys_platform")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("'nux' in sys_platform")?.evaluate(linux, no_extras.view_of())
+    assert !MarkerTree.parse("sys_platform in 'nux'")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("sys_platform in 'linux darwin'")?.evaluate(linux, no_extras.view_of())
+    assert MarkerTree.parse("'win32' not in sys_platform")?.evaluate(linux, no_extras.view_of())
+    assert !MarkerTree.parse("'posix' not in os_name")?.evaluate(linux, no_extras.view_of())
+
+    // Extras with PEP 503 normalization
+    let m_dev: MarkerTree = MarkerTree.parse("extra == 'dev'")?
+    let m_not_dev: MarkerTree = MarkerTree.parse("extra != 'dev'")?
+    let m_norm: MarkerTree = MarkerTree.parse("'My_Extra' == extra")?
+    let ex_dev: Vec<str> = ["dev"]
+    let ex_norm: Vec<str> = ["my-extra"]
+    let ex_other: Vec<str> = ["test"]
+    assert !m_dev.evaluate(linux, no_extras.view_of())
+    assert m_dev.evaluate(linux, ex_dev.view_of())
+    assert !m_dev.evaluate(linux, ex_other.view_of())
+    assert m_not_dev.evaluate(linux, no_extras.view_of())
+    assert !m_not_dev.evaluate(linux, ex_dev.view_of())
+    assert m_not_dev.evaluate(linux, ex_other.view_of())
+    assert m_norm.evaluate(linux, ex_norm.view_of())
+
+    // Precedence: `and` binds tighter than `or`!
+    // T or F and F  ==>  T or (F and F)  ==>  TRUE
+    // (T or F) and F  ==>  T and F  ==>  FALSE
+    let m_prec: MarkerTree = MarkerTree.parse(
+        "sys_platform == 'linux' or sys_platform == 'win32' and python_version == '2.7'"
+    )?
+    let m_grouped: MarkerTree = MarkerTree.parse(
+        "(sys_platform == 'linux' or sys_platform == 'win32') and python_version == '2.7'"
+    )?
+    assert m_prec.evaluate(linux, no_extras.view_of())
+    assert !m_grouped.evaluate(linux, no_extras.view_of())
+    assert m_grouped.to_str() == "(sys_platform == 'linux' or sys_platform == 'win32') and python_version == '2.7'"
+
+    // No-space syntax & deprecated PEP 345 names
+    let m_nospace: MarkerTree = MarkerTree.parse(
+        "python_version == \"3.12\" and(sys_platform == \"win32\" or(os_name == \"posix\" and implementation_name == 'cpython'))"
+    )?
+    assert m_nospace.evaluate(linux, no_extras.view_of())
+    assert Requirement.parse("pytest;python_version<='4.0'")?.evaluate_markers(linux, no_extras.view_of())
+    assert Requirement.parse("pytest;'4.0'>=python_version")?.evaluate_markers(linux, no_extras.view_of())
+
+    let m_depr: MarkerTree = MarkerTree.parse(
+        "os.name == 'posix' and platform.machine == 'x86_64' and platform.python_implementation == 'CPython' and sys.platform == 'linux'"
+    )?
+    assert m_depr.evaluate(linux, no_extras.view_of())
+
+    // Nesting limit: 32 succeeds, 33 fails with MarkerNestingTooDeep
+    let ok32: str = "((((((((((((((((((((((((((((((((os_name == 'posix'))))))))))))))))))))))))))))))))"
+    assert MarkerTree.parse(ok32)?.evaluate(linux, no_extras.view_of())
+    let bad33: str = "(((((((((((((((((((((((((((((((((os_name == 'posix')))))))))))))))))))))))))))))))))"
+    let err33: Result<MarkerTree, Pep508Error> = try MarkerTree.parse(bad33)
+    assert err33 is .Err(Pep508Error { kind: .MarkerNestingTooDeep, .. })
+}
+
+test "PEP 508 error diagnostics and span accuracy (ported from uv-pep508)" {
+    let invalid: [str; 31] = [
+        "",
+        "   ",
+        "_name",
+        "name_",
+        "black[",
+        "black[d",
+        "black[d,",
+        "black[_d]",
+        "black[,]",
+        "black[d,]",
+        "black[jüpyter]",
+        "foo[bar-]",
+        "foo[bar_]",
+        "foo[bar.]",
+        "name[bar baz]",
+        "name[bar, baz >= 1.0",
+        "numpy ( ><1.19 )",
+        "numpy ( >=1.19",
+        "numpy % 1.16",
+        "numpy>=1.19,,",
+        "numpy(>=1.19,,)",
+        "numpy(,)",
+        "name @",
+        "demo @ not-a-url",
+        "git+https://github.com/pallets/flask.git",
+        "/path/to/flask.tar.gz",
+        "requests-2.26.0.tar.gz",
+        "numpy; sys_platform",
+        "numpy; sys_platform ==",
+        "name; '3.7' notin python_version",
+        "name; python_version == 3.10",
+    ]
+    for i in 0u64..31u64 {
+        assert (try Requirement.parse(invalid[i])).is_err()
+    }
+
+    // Additional marker syntax errors
+    assert (try Requirement.parse("name; invalid_name")).is_err()
+    assert (try Requirement.parse("name; '3.7' <= invalid_name")).is_err()
+    assert (try Requirement.parse("name; '3.6'inpython_version")).is_err()
+    assert (try Requirement.parse("name; '3.7' not python_version")).is_err()
+    assert (try Requirement.parse("name; '3.7' ~ python_version")).is_err()
+    assert (try Requirement.parse("name; sys_platform == 'win32' or")).is_err()
+    assert (try Requirement.parse("name; sys_platform == 'win32' or (os_name == 'linux'")).is_err()
+    assert (try Requirement.parse("name; os_name == 'unclosed")).is_err()
+    assert (try Requirement.parse("name >= 1.0 #")).is_err()
+    assert (try Requirement.parse("name==1.0.org1")).is_err()
+    assert (try Requirement.parse("name==")).is_err()
+    assert (try Requirement.parse("name 1.0")).is_err()
+    assert (try Requirement.parse("numpy >=1.1.*")).is_err()
+    assert (try Requirement.parse("==0.0")).is_err()
+
+    // Verify exact span + caret formatting
+    let src: str = "numpy % 1.16"
+    let r: Result<Requirement, Pep508Error> = try Requirement.parse(src)
+    assert r is .Err(Pep508Error { kind: .UnexpectedToken, span: Span { start: 6u64, end: 7u64 }, .. })
+    if r is .Err(e) {
+        let formatted: str = e.format_with_source(src)
+        assert formatted.contains("numpy % 1.16\n      ^")
+    }
+}
+
+test "requirements.txt parser: comments, blank lines, CRLF, URL fragments, and backslash continuations" {
+    let txt: str = "# Top comment\n\n   # Indented comment\nrequests[security, tests] >= 2.8.1, \\\n  == 2.8.* ; python_version < \"3.12\" # inline comment\r\n\r\npip @ https://github.com/pypa/pip/archive/1.3.1.zip#sha1=da9234ee9982d4bbb3c72346a6de940a148ea686 # keep fragment!\nflask >= 3.0 ; platform_version == \"#1 SMP\" # hash inside quotes kept\nnumpy >= 1.26, \\\r\n  < 2.0\n"
+
+    let reqs: Vec<Requirement> = parse_requirements_txt(txt)?
+    assert reqs.len() == 4u64
+
+    assert reqs[0u64].name.as_str() == "requests"
+    assert reqs[0u64].extras.len() == 2u64
+    assert reqs[0u64].marker.is_some()
+
+    assert reqs[1u64].name.as_str() == "pip"
+    assert reqs[1u64].version_or_url == .Some(.Url("https://github.com/pypa/pip/archive/1.3.1.zip#sha1=da9234ee9982d4bbb3c72346a6de940a148ea686"))
+
+    assert reqs[2u64].name.as_str() == "flask"
+    let no_extras: Vec<str> = []
+    assert reqs[2u64].evaluate_markers(MarkerEnvironment.linux_x86_64_py312(), no_extras.view_of())
+
+    assert reqs[3u64].name.as_str() == "numpy"
+    assert reqs[3u64].matches_version(Version.parse("1.26.4")?)
+    assert !reqs[3u64].matches_version(Version.parse("2.0.0")?)
+
+    // Error line-number accuracy across comments & continuations
+    let bad_txt: str = "# line 1\nrequests >= 2.0\n# line 3\nfoo >= 1.0, \\\n  invalid_clause\n"
+    let err_res: Result<Vec<Requirement>, RequirementsTxtError> = try parse_requirements_txt(bad_txt)
+    assert err_res is .Err(RequirementsTxtError { line: 4u64, .. })
+}

@@ -1,0 +1,255 @@
+/// Property and fuzzing tests using `std.Tape`:
+/// - Total order (`std.Ord`) axioms, `Eq`/`Hash` invariance, and trailing-zero equivalence on `Version`
+/// - Canonicalization idempotency & lossless roundtrip on `Version` and `PackageName`
+/// - Exact equivalence between zero-allocation validators and full parsers
+/// - Specifier operator duality (`==`/`!=`, `==.*`/`!=.*`, `~=` expansion, `<=`/`>=` totality)
+/// - Trap-free fuzzing across all PEP 503, PEP 440, PEP 508, and `requirements.txt` parsers.
+namespace pep440_pep508
+
+/// Draws a small ASCII string from a PEP-relevant alphabet (digits, letters, separators, operators, quotes, punctuation).
+priv fn draw_fuzz_ascii(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: [u8] = "0123456789abcdevprstzABC!.-_+*~=<>;,()[]@'\" #\\/\n"
+    let alen: u64 = alphabet.len()
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: str = ""
+    for _ in 0u64..n {
+        let b: u8 = alphabet[t.pick(alen)]
+        if b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Draws a random valid PEP 440 `Version` covering epochs, multi-segment releases,
+/// pre/post/dev combinations, and mixed numeric/string local segments.
+priv fn draw_version(mut t: std.Tape) -> Version {
+    let epoch: u64 = if t.pick(5u64) == 0u64 { t.pick(4u64) } else { 0u64 }
+    let rlen: u64 = 1u64 + t.pick(4u64)
+    let release: Vec<u64> = Vec.with_capacity<u64>(rlen)
+    for _ in 0u64..rlen {
+        release.push(t.pick(12u64))
+    }
+
+    let pre: Option<Prerelease> = match t.pick(5u64) {
+        0u64 => .Some(Prerelease.new(.Alpha, t.pick(5u64))),
+        1u64 => .Some(Prerelease.new(.Beta, t.pick(5u64))),
+        2u64 => .Some(Prerelease.new(.Rc, t.pick(5u64))),
+        _ => .None,
+    }
+    let post: Option<u64> = if t.pick(3u64) == 0u64 { .Some(t.pick(5u64)) } else { .None }
+    let dev: Option<u64> = if t.pick(3u64) == 0u64 { .Some(t.pick(5u64)) } else { .None }
+
+    let local: Vec<LocalSegment> = []
+    if t.pick(3u64) == 0u64 {
+        let llen: u64 = 1u64 + t.pick(3u64)
+        for _ in 0u64..llen {
+            if t.pick(2u64) == 0u64 {
+                local.push(.Int(t.pick(20u64)))
+            } else {
+                let tok: str = match t.pick(4u64) {
+                    0u64 => "abc",
+                    1u64 => "dev1",
+                    2u64 => "xyz",
+                    _ => "01a",
+                }
+                local.push(.Str(tok))
+            }
+        }
+    }
+
+    Version {
+        epoch,
+        release: move release,
+        pre,
+        post,
+        dev,
+        local: move local,
+    }
+}
+
+/// Draws a random valid PEP 503 package name (with mixed case and separator runs).
+priv fn draw_package_name(mut t: std.Tape) -> str {
+    let alnum: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let seps: [u8] = "-_."
+    let parts: u64 = 1u64 + t.pick(4u64)
+    let out: str = ""
+    for p in 0u64..parts {
+        if p > 0u64 {
+            let sep_n: u64 = 1u64 + t.pick(3u64)
+            for _ in 0u64..sep_n {
+                let sb: u8 = seps[t.pick(3u64)]
+                if sb < 128u8 { out.push_byte(sb) }
+            }
+        }
+        let plen: u64 = 1u64 + t.pick(5u64)
+        for _ in 0u64..plen {
+            let ab: u8 = alnum[t.pick(alnum.len())]
+            if ab < 128u8 { out.push_byte(ab) }
+        }
+    }
+    out
+}
+
+test "property: Version total order axioms (reflexive, antisymmetric, transitive) and Eq/Hash agreement" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let a: Version = draw_version(mut t)
+        let b: Version = draw_version(mut t)
+        let c: Version = draw_version(mut t)
+
+        // Reflexivity
+        assert std.Ord.cmp(a, a) == .Equal
+        assert a == a
+
+        // Antisymmetry
+        let ab: Ordering = std.Ord.cmp(a, b)
+        let ba: Ordering = std.Ord.cmp(b, a)
+        match ab {
+            .Less => assert ba == .Greater,
+            .Equal => {
+                assert ba == .Equal
+                assert a == b
+                assert std.Hash.hash(a) == std.Hash.hash(b)
+            }
+            .Greater => assert ba == .Less,
+        }
+
+        // Transitivity
+        let bc: Ordering = std.Ord.cmp(b, c)
+        let ac: Ordering = std.Ord.cmp(a, c)
+        if ab != .Greater && bc != .Greater {
+            assert ac != .Greater
+            if ab == .Less || bc == .Less {
+                assert ac == .Less
+            }
+        }
+
+        // Trailing-zero equality & hash invariance
+        let padded_rel: Vec<u64> = a.release.clone()
+        padded_rel.push(0u64)
+        padded_rel.push(0u64)
+        let a_padded: Version = Version { release: move padded_rel, ..a.clone() }
+        assert a == a_padded
+        assert std.Ord.cmp(a, a_padded) == .Equal
+        assert std.Hash.hash(a) == std.Hash.hash(a_padded)
+    }
+}
+
+test "property: Version canonicalization is idempotent and lossless under roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let v: Version = draw_version(mut t)
+        let s1: str = v.to_canonical()
+        assert is_valid_version(s1)
+        let v2: Version = Version.parse(s1)?
+        assert v2 == v
+        let s2: str = v2.to_canonical()
+        assert s2 == s1
+        assert Version.parse(s2)? == v
+    }
+}
+
+test "property: PEP 503 normalization is idempotent and matches is_valid_package_name" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: str = draw_package_name(mut t)
+        assert is_valid_package_name(raw)
+        let p1: PackageName = PackageName.parse(raw)?
+        let p2: PackageName = PackageName.parse(p1.as_str())?
+        assert p1 == p2
+        assert p1.as_str() == p2.as_str()
+        assert is_valid_package_name(p1.as_str())
+    }
+}
+
+test "property: PEP 440 specifier dualities (==/!=, ==.*/!=.*, ~= expansion, <=/>= totality)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let a: Version = draw_version(mut t)
+        let b: Version = draw_version(mut t)
+        let b_pub: Version = b.without_local()
+
+        // == and != are exact negations (both with and without local)
+        let eq_s: VersionSpecifier = VersionSpecifier.from_version(.Equal, b.clone())?
+        let ne_s: VersionSpecifier = VersionSpecifier.from_version(.NotEqual, b.clone())?
+        assert eq_s.contains(a) == !ne_s.contains(a)
+
+        // ==.* and !=.* are exact negations on release prefix
+        let b_base: Version = b.base_version()
+        let eq_star: VersionSpecifier = VersionSpecifier.from_pattern(.Equal, VersionPattern { version: b_base.clone(), wildcard: true })?
+        let ne_star: VersionSpecifier = VersionSpecifier.from_pattern(.NotEqual, VersionPattern { version: b_base.clone(), wildcard: true })?
+        assert eq_star.contains(a) == !ne_star.contains(a)
+
+        // >= and <= cover the entire space; > implies >=; < implies <=
+        let ge_s: VersionSpecifier = VersionSpecifier.from_version(.GreaterThanEqual, b_pub.clone())?
+        let le_s: VersionSpecifier = VersionSpecifier.from_version(.LessThanEqual, b_pub.clone())?
+        let gt_s: VersionSpecifier = VersionSpecifier.from_version(.GreaterThan, b_pub.clone())?
+        let lt_s: VersionSpecifier = VersionSpecifier.from_version(.LessThan, b_pub.clone())?
+        assert ge_s.contains(a) || le_s.contains(a)
+        if gt_s.contains(a) { assert ge_s.contains(a) }
+        if lt_s.contains(a) { assert le_s.contains(a) }
+
+        // ~= V.N == (>= V.N AND == V.*) when b_pub has >= 2 release segments
+        if b_pub.release.len() >= 2u64 {
+            let tilde: VersionSpecifier = VersionSpecifier.from_version(.TildeEqual, b_pub.clone())?
+            let prefix_rel: Vec<u64> = []
+            for i in 0u64..(b_pub.release.len() - 1u64) {
+                prefix_rel.push(b_pub.release[i])
+            }
+            let prefix_ver: Version = Version {
+                epoch: b_pub.epoch,
+                release: move prefix_rel,
+                pre: .None,
+                post: .None,
+                dev: .None,
+                local: [],
+            }
+            let prefix_star: VersionSpecifier = VersionSpecifier.from_pattern(
+                .Equal,
+                VersionPattern { version: move prefix_ver, wildcard: true },
+            )?
+            assert tilde.contains(a) == (ge_s.contains(a) && prefix_star.contains(a))
+        }
+    }
+}
+
+test "property: trap-free fuzzing and validator/parser parity across all parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let env: MarkerEnvironment = MarkerEnvironment.linux_x86_64_py312()
+    let extras: Vec<str> = ["dev"]
+    for _ in 0u64..24u64 {
+        let s: str = draw_fuzz_ascii(mut t, 36u64)
+
+        // Exact parity between zero-alloc validators and full parsers
+        let r_name: Result<PackageName, NameError> = try PackageName.parse(s)
+        assert is_valid_package_name(s) == r_name.is_ok()
+
+        let r_ver: Result<Version, VersionError> = try Version.parse(s)
+        assert is_valid_version(s) == r_ver.is_ok()
+
+        let r_pat: Result<VersionPattern, VersionError> = try VersionPattern.parse(s)
+        assert is_valid_version_pattern(s) == r_pat.is_ok()
+
+        // Never trap on specifier, marker, requirement, or requirements.txt parsers
+        let r_spec: Result<VersionSpecifier, SpecifierError> = try VersionSpecifier.parse(s)
+        assert r_spec.is_ok() || r_spec.is_err()
+
+        let r_specs: Result<VersionSpecifiers, SpecifierError> = try VersionSpecifiers.parse(s)
+        assert r_specs.is_ok() || r_specs.is_err()
+
+        let r_marker: Result<MarkerTree, Pep508Error> = try MarkerTree.parse(s)
+        if r_marker is .Ok(mt) {
+            let _ = mt.evaluate(env, extras.view_of())
+        }
+
+        let r_req: Result<Requirement, Pep508Error> = try Requirement.parse(s)
+        if r_req is .Ok(rq) {
+            let _ = rq.evaluate_markers(env, extras.view_of())
+            let _ = rq.to_str()
+        }
+
+        let r_txt: Result<Vec<Requirement>, RequirementsTxtError> = try parse_requirements_txt(s)
+        assert r_txt.is_ok() || r_txt.is_err()
+    }
+}

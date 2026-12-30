@@ -1,0 +1,155 @@
+/// PEP 503 package and extra name validation and canonical normalization.
+///
+/// Follows the official Python packaging grammar:
+/// `^([A-Z0-9]|[A-Z0-9][A-Z0-9._-]*[A-Z0-9])$` (ASCII case-insensitive),
+/// normalizing any contiguous run of `[-_.]+` to a single `-` and lowercasing ASCII letters.
+namespace pep440_pep508
+
+/// A validated, PEP 503-normalized Python distribution or extra name
+/// (e.g., `Django_Rest.Framework` normalizes to `django-rest-framework`).
+pub struct PackageName {
+    priv normalized: str
+}
+
+/// Validates whether `input` matches the official PEP 503/508 package name grammar:
+/// `^([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$`.
+///
+/// Performs a single linear byte scan with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn is_valid_package_name(input: str) -> bool {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    if !is_ascii_alnum(bytes[0u64]) {
+        return false
+    }
+    if n == 1u64 {
+        return true
+    }
+    if !is_ascii_alnum(bytes[n - 1u64]) {
+        return false
+    }
+    for i in 1u64..(n - 1u64) {
+        let b: u8 = bytes[i]
+        if !is_ascii_alnum(b) && !is_pep_sep(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and normalizes a PEP 503 package name from raw byte bounds `[start, end)`.
+priv fn parse_package_name_bounds(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+) -> PackageName fails { NameError } {
+    let n: u64 = end - start
+    if n == 0u64 {
+        fail NameError { kind: .Empty, at: start }
+    }
+    let first: u8 = bytes[start]
+    if !is_ascii_alnum(first) {
+        fail NameError { kind: .InvalidStart { byte: first }, at: start }
+    }
+    let last: u8 = bytes[end - 1u64]
+    if n > 1u64 && !is_ascii_alnum(last) {
+        // Scan interior first so an earlier invalid byte reports at its own offset.
+        for i in (start + 1u64)..(end - 1u64) {
+            let b: u8 = bytes[i]
+            if !is_ascii_alnum(b) && !is_pep_sep(b) {
+                fail NameError { kind: .InvalidChar { byte: b }, at: i }
+            }
+        }
+        fail NameError { kind: .InvalidEnd { byte: last }, at: end - 1u64 }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let in_sep: bool = false
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if is_ascii_alnum(b) {
+            out.push_byte(to_ascii_lower(b))
+            in_sep = false
+        } else if is_pep_sep(b) {
+            if !in_sep {
+                out.push_byte(45u8)
+                in_sep = true
+            }
+        } else {
+            fail NameError { kind: .InvalidChar { byte: b }, at: i }
+        }
+    }
+    let normalized: str = out.to_str() catch {
+        std.Malformed { .. } => fail NameError { kind: .InvalidChar { byte: 0u8 }, at: start }
+    }
+    PackageName { normalized }
+}
+
+/// Parses and PEP 503-normalizes a Python package or extra name.
+///
+/// Examples:
+/// - `PackageName.parse("Django_Rest.Framework")` -> `"django-rest-framework"`
+/// - `PackageName.parse("foo--__..bar")` -> `"foo-bar"`
+/// - `PackageName.parse("A")` -> `"a"`
+pub fn PackageName.parse(input: str) -> PackageName fails { NameError } {
+    let bytes: [u8] = input
+    parse_package_name_bounds(bytes, 0u64, bytes.len())?
+}
+
+/// Convenience helper that validates `input` and returns its PEP 503 normalized string.
+pub fn normalize_package_name(input: str) -> str fails { NameError } {
+    let pkg: PackageName = PackageName.parse(input)?
+    pkg.to_str()
+}
+
+/// Borrows the canonical normalized name as a `view str`.
+@inline
+pub fn PackageName.as_str(p: PackageName) -> view str {
+    p.normalized
+}
+
+/// Returns an owned copy of the canonical normalized name.
+@inline
+pub fn PackageName.to_str(p: PackageName) -> str {
+    p.normalized.clone()
+}
+
+/// Length in bytes of the canonical normalized name.
+@inline
+pub fn PackageName.len(p: PackageName) -> u64 {
+    p.normalized.len()
+}
+
+impl std.Eq for PackageName {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        a.normalized == b.normalized
+    }
+}
+
+impl std.Ord for PackageName {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.normalized, b.normalized)
+    }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Hash for PackageName {
+    @inline
+    fn hash(p: Self) -> u64 {
+        let bytes: [u8] = p.normalized
+        fnv_mix_bytes(std.hash.FNV_BASIS, bytes)
+    }
+}
+
+impl std.Show for PackageName {
+    @inline
+    fn show(p: Self, mut s: str) {
+        s.push(p.normalized)
+    }
+}

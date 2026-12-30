@@ -1,0 +1,657 @@
+/// PEP 508 dependency requirement parser, canonical formatter, and `requirements.txt` parser.
+namespace pep440_pep508
+
+/// Either a PEP 440 version specifier set (`>= 2.8.1, == 2.8.*`) or a direct URL (`@ https://...`).
+pub enum VersionOrUrl {
+    /// PEP 440 version specifier set.
+    Specifiers(VersionSpecifiers),
+    /// Direct URL reference (`name @ <url>`).
+    Url(str),
+}
+
+impl std.Eq for VersionOrUrl {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Specifiers(x), .Specifiers(y)) => x == y,
+            (.Url(x), .Url(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+impl std.Show for VersionOrUrl {
+    fn show(v: Self, mut s: str) {
+        match v {
+            .Specifiers(specs) => specs.push_compact(mut s),
+            .Url(u) => s.push(u),
+        }
+    }
+}
+
+/// A parsed PEP 508 dependency specifier, such as:
+/// `requests [security, tests] >= 2.8.1, == 2.8.* ; python_version < "3.12" and sys_platform == "linux"`
+/// or `pip @ https://github.com/pypa/pip/archive/1.3.1.zip#sha1=... ; sys_platform == "linux"`.
+pub struct Requirement {
+    /// PEP 503-normalized distribution name.
+    pub name: PackageName
+    /// PEP 503-normalized extras requested inside `[...]`.
+    pub extras: Vec<PackageName>
+    /// Optional version specifier set or direct URL reference.
+    pub version_or_url: Option<VersionOrUrl>
+    /// Optional environment marker expression after `;`.
+    pub marker: Option<MarkerTree>
+}
+
+impl std.Eq for Requirement {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.name != b.name { return false }
+        if a.extras.len() != b.extras.len() { return false }
+        for i in 0u64..a.extras.len() {
+            if a.extras[i] != b.extras[i] { return false }
+        }
+        if a.version_or_url != b.version_or_url { return false }
+        a.marker == b.marker
+    }
+}
+
+/// Appends the canonical PEP 508 string representation of `req` onto `s`.
+pub fn Requirement.push_to(req: Requirement, mut s: str) {
+    s.push(req.name.as_str())
+    let elen: u64 = req.extras.len()
+    if elen > 0u64 {
+        s.push_byte('[')
+        for i in 0u64..elen {
+            if i > 0u64 {
+                s.push_byte(',')
+            }
+            s.push(req.extras[i].as_str())
+        }
+        s.push_byte(']')
+    }
+    if req.version_or_url is .Some(vou) {
+        match vou {
+            .Specifiers(specs) => {
+                if !specs.is_empty() {
+                    specs.push_compact(mut s)
+                }
+            }
+            .Url(u) => {
+                s.push(" @ ")
+                s.push(u)
+            }
+        }
+    }
+    if req.marker is .Some(m) {
+        s.push(" ; ")
+        std.Show.show(m, mut s)
+    }
+}
+
+/// Returns the canonical PEP 508 formatted string of `req`.
+pub fn Requirement.to_str(req: Requirement) -> str {
+    let s: str = ""
+    req.push_to(mut s)
+    s
+}
+
+impl std.Show for Requirement {
+    @inline
+    fn show(req: Self, mut s: str) {
+        req.push_to(mut s)
+    }
+}
+
+/// Evaluates `req.marker` against `env` and active `extras`.
+/// Returns `true` unconditionally when `req.marker` is `.None`.
+pub fn Requirement.evaluate_markers(
+    req: Requirement,
+    env: MarkerEnvironment,
+    extras: [str],
+) -> bool {
+    match req.marker {
+        .None => true,
+        .Some(m) => m.evaluate(env, extras),
+    }
+}
+
+/// Checks whether candidate `ver` satisfies `req.version_or_url`.
+/// Returns `true` when unconstrained (`.None`), evaluates PEP 440 specifiers for `.Specifiers`,
+/// and returns `false` for `.Url` requirements (which pin a direct artifact rather than a range).
+pub fn Requirement.matches_version(req: Requirement, ver: Version) -> bool {
+    match req.version_or_url {
+        .None => true,
+        .Some(.Specifiers(specs)) => specs.contains(ver),
+        .Some(.Url(_)) => false,
+    }
+}
+
+/// Checks whether `bytes[start..end]` looks like an archive filename (`.whl`, `.zip`, `.tgz`, `.tar`, `.tar.gz`).
+priv fn ends_with_ci(bytes: [u8], start: u64, end: u64, suffix: str) -> bool {
+    let sb: [u8] = suffix
+    let slen: u64 = sb.len()
+    if end - start < slen {
+        return false
+    }
+    starts_with_ci(bytes, end - slen, sb)
+}
+
+priv fn looks_like_archive_bytes(bytes: [u8], start: u64, end: u64) -> bool {
+    ends_with_ci(bytes, start, end, ".whl")
+        || ends_with_ci(bytes, start, end, ".zip")
+        || ends_with_ci(bytes, start, end, ".tgz")
+        || ends_with_ci(bytes, start, end, ".tar")
+        || ends_with_ci(bytes, start, end, ".tar.gz")
+}
+
+/// Checks whether `bytes[start..end]` starts with a valid RFC 3986 URI scheme (`[A-Za-z][A-Za-z0-9+.-]*:`).
+priv fn has_valid_uri_scheme(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end || !is_ascii_alpha(bytes[start]) {
+        return false
+    }
+    let i: u64 = start + 1u64
+    while i < end {
+        let b: u8 = bytes[i]
+        if b == 58u8 { // ':'
+            return true
+        }
+        if !is_ascii_alnum(b) && b != 43u8 && b != 45u8 && b != 46u8 {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Heuristic matching `uv-pep508`: detects bare URLs or filesystem paths lacking `package @`.
+priv fn looks_like_unnamed_url(bytes: [u8], start: u64, end: u64) -> bool {
+    let tok_end: u64 = start
+    while tok_end < end && !is_ascii_ws(bytes[tok_end]) {
+        tok_end += 1u64
+    }
+    if tok_end == start {
+        return false
+    }
+    let first: u8 = bytes[start]
+    if first == 47u8 || first == 92u8 || first == 46u8 { // '/', '\\', '.'
+        return true
+    }
+    if has_valid_uri_scheme(bytes, start, tok_end) {
+        return true
+    }
+    for i in start..tok_end {
+        if bytes[i] == 47u8 || bytes[i] == 92u8 {
+            return true
+        }
+    }
+    looks_like_archive_bytes(bytes, start, tok_end)
+}
+
+/// Parses optional `[extra1, extra2]` from `bytes[pos..end]`.
+priv fn parse_extras_bounds(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+) -> Vec<PackageName> fails { Pep508Error } {
+    if pos >= end || bytes[pos] != 91u8 { // '['
+        return []
+    }
+    let open_pos: u64 = pos
+    pos += 1u64
+    skip_marker_ws(bytes, mut pos, end)
+
+    let extras: Vec<PackageName> = []
+    let is_first: bool = true
+
+    while true {
+        if pos >= end {
+            fail Pep508Error {
+                kind: .UnclosedExtras,
+                span: Span.new(open_pos, open_pos + 1u64),
+                message: "missing closing ']' in extras list",
+            }
+        }
+        if bytes[pos] == 93u8 { // ']'
+            pos += 1u64
+            break
+        }
+        if !is_first {
+            if bytes[pos] != 44u8 { // ','
+                fail Pep508Error {
+                    kind: .InvalidExtra,
+                    span: Span.new(pos, pos + 1u64),
+                    message: "expected ',' or ']' after extra name",
+                }
+            }
+            pos += 1u64
+            skip_marker_ws(bytes, mut pos, end)
+            if pos >= end {
+                fail Pep508Error {
+                    kind: .UnclosedExtras,
+                    span: Span.new(open_pos, open_pos + 1u64),
+                    message: "missing closing ']' after ',' in extras list",
+                }
+            }
+            if bytes[pos] == 93u8 {
+                fail Pep508Error {
+                    kind: .InvalidExtra,
+                    span: Span.new(pos, pos + 1u64),
+                    message: "expected extra name after ',', found ']'",
+                }
+            }
+        } else if bytes[pos] == 44u8 {
+            fail Pep508Error {
+                kind: .InvalidExtra,
+                span: Span.new(pos, pos + 1u64),
+                message: "expected extra name or ']', found ','",
+            }
+        }
+
+        let ex_start: u64 = pos
+        if !is_ascii_alnum(bytes[pos]) {
+            fail Pep508Error {
+                kind: .InvalidExtra,
+                span: Span.new(pos, pos + 1u64),
+                message: "extra name must start with an ASCII alphanumeric character",
+            }
+        }
+        while pos < end && (is_ascii_alnum(bytes[pos]) || is_pep_sep(bytes[pos])) {
+            pos += 1u64
+        }
+        let ex_end: u64 = pos
+        if pos < end && bytes[pos] != 44u8 && bytes[pos] != 93u8 && !is_ascii_ws(bytes[pos]) {
+            fail Pep508Error {
+                kind: .InvalidExtra,
+                span: Span.new(pos, pos + 1u64),
+                message: "invalid character inside extra name",
+            }
+        }
+        let extra: PackageName = parse_package_name_bounds(bytes, ex_start, ex_end) catch {
+            NameError { at, .. } => fail Pep508Error {
+                kind: .InvalidExtra,
+                span: Span.new(at, at + 1u64),
+                message: "extra name must end with an ASCII alphanumeric character",
+            }
+        }
+        extras.push(move extra)
+        skip_marker_ws(bytes, mut pos, end)
+        is_first = false
+    }
+
+    extras
+}
+
+/// Parses a direct URL after `@` inside `bytes[pos..end]`.
+priv fn parse_direct_url(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+) -> str fails { Pep508Error } {
+    skip_marker_ws(bytes, mut pos, end)
+    let url_start: u64 = pos
+    let url_end: u64 = pos
+
+    while pos < end {
+        let b: u8 = bytes[pos]
+        if b == 10u8 || b == 13u8 {
+            break
+        }
+        if is_ascii_ws(b) {
+            // Check if whitespace leads to EOL, `;` (marker), or `#` (comment).
+            let look: u64 = pos
+            skip_marker_ws(bytes, mut look, end)
+            if look >= end || bytes[look] == 59u8 || bytes[look] == 35u8 {
+                pos = look
+                break
+            }
+            fail Pep508Error {
+                kind: .InvalidUrl,
+                span: Span.new(pos, pos + 1u64),
+                message: "whitespace is not permitted inside a direct URL",
+            }
+        }
+        // `;` or `#` immediately followed by whitespace ends the URL (matching `uv-pep508`).
+        if (b == 59u8 || b == 35u8) && pos + 1u64 < end && is_ascii_ws(bytes[pos + 1u64]) {
+            break
+        }
+        if b < 32u8 || b == 127u8 {
+            fail Pep508Error {
+                kind: .InvalidUrl,
+                span: Span.new(pos, pos + 1u64),
+                message: "control character is not permitted inside a URL",
+            }
+        }
+        pos += 1u64
+        url_end = pos
+    }
+
+    if url_end == url_start {
+        fail Pep508Error {
+            kind: .MissingUrl,
+            span: Span.new(url_start, url_start),
+            message: "expected URL after '@'",
+        }
+    }
+
+    if !has_valid_uri_scheme(bytes, url_start, url_end) {
+        fail Pep508Error {
+            kind: .InvalidUrl,
+            span: Span.new(url_start, url_end),
+            message: "direct URL must include a valid URI scheme (e.g., https:// or file:///)",
+        }
+    }
+
+    std.text.from_utf8_slice(bytes[url_start..url_end]) catch {
+        std.Malformed { .. } => fail Pep508Error {
+            kind: .InvalidUrl,
+            span: Span.new(url_start, url_end),
+            message: "direct URL contains invalid UTF-8",
+        }
+    }
+}
+
+/// Parses a PEP 508 dependency specifier string into a `Requirement`.
+pub fn Requirement.parse(input: str) -> Requirement fails { Pep508Error } {
+    let bytes: [u8] = input
+    let end: u64 = bytes.len()
+    let pos: u64 = 0u64
+
+    skip_marker_ws(bytes, mut pos, end)
+    if pos >= end {
+        fail Pep508Error {
+            kind: .Empty,
+            span: Span.new(0u64, 0u64),
+            message: "empty dependency specification",
+        }
+    }
+
+    // 1. Package name.
+    let name_start: u64 = pos
+    if !is_ascii_alnum(bytes[pos]) {
+        if looks_like_unnamed_url(bytes, name_start, end) {
+            let tok_end: u64 = name_start
+            while tok_end < end && !is_ascii_ws(bytes[tok_end]) {
+                tok_end += 1u64
+            }
+            fail Pep508Error {
+                kind: .UnsupportedUnnamedUrl,
+                span: Span.new(name_start, tok_end),
+                message: "URL requirement must be preceded by a package name (e.g., `pkg @ https://...`)",
+            }
+        }
+        fail Pep508Error {
+            kind: .InvalidPackageName,
+            span: Span.new(pos, pos + 1u64),
+            message: "expected package name starting with an ASCII alphanumeric character",
+        }
+    }
+    while pos < end && (is_ascii_alnum(bytes[pos]) || is_pep_sep(bytes[pos])) {
+        pos += 1u64
+    }
+    let name_end: u64 = pos
+    let name: PackageName = parse_package_name_bounds(bytes, name_start, name_end) catch {
+        NameError { at, .. } => fail Pep508Error {
+            kind: .InvalidPackageName,
+            span: Span.new(at, at + 1u64),
+            message: "package name must end with an ASCII alphanumeric character",
+        }
+    }
+
+    skip_marker_ws(bytes, mut pos, end)
+
+    // 2. Optional extras `[extra1, extra2]`.
+    let extras: Vec<PackageName> = parse_extras_bounds(bytes, mut pos, end)?
+    skip_marker_ws(bytes, mut pos, end)
+
+    // 3. Optional version specifiers (bare or parenthesized) or direct URL (`@ ...`).
+    let version_or_url: Option<VersionOrUrl> = if pos >= end || bytes[pos] == 59u8 {
+        .None
+    } else if bytes[pos] == 64u8 { // '@'
+        pos += 1u64
+        let url: str = parse_direct_url(bytes, mut pos, end)?
+        .Some(.Url(url))
+    } else if bytes[pos] == 40u8 { // '('
+        let open_pos: u64 = pos
+        pos += 1u64
+        let spec_start: u64 = pos
+        while pos < end && bytes[pos] != 41u8 {
+            pos += 1u64
+        }
+        if pos >= end {
+            fail Pep508Error {
+                kind: .UnclosedParen,
+                span: Span.new(open_pos, open_pos + 1u64),
+                message: "missing closing ')' for parenthesized version specifier",
+            }
+        }
+        let spec_end: u64 = pos
+        pos += 1u64 // consume ')'
+        let (ts, te): (u64, u64) = trim_ascii_bounds(bytes, spec_start, spec_end)
+        if ts >= te {
+            // `pkg ()` has an empty specifier inside parens — treat as empty specifiers.
+            .Some(.Specifiers(VersionSpecifiers.empty()))
+        } else {
+            let specs: VersionSpecifiers = parse_specifiers_bounds(bytes, spec_start, spec_end) catch {
+                SpecifierError { kind, span } => fail Pep508Error {
+                    kind: .InvalidSpecifier,
+                    span,
+                    message: (SpecifierError { kind, span }).format(),
+                }
+            }
+            .Some(.Specifiers(move specs))
+        }
+    } else if is_op_char(bytes[pos]) {
+        let spec_start: u64 = pos
+        while pos < end && bytes[pos] != 59u8 {
+            pos += 1u64
+        }
+        let specs: VersionSpecifiers = parse_specifiers_bounds(bytes, spec_start, pos) catch {
+            SpecifierError { kind, span } => fail Pep508Error {
+                kind: .InvalidSpecifier,
+                span,
+                message: (SpecifierError { kind, span }).format(),
+            }
+        }
+        .Some(.Specifiers(move specs))
+    } else {
+        if looks_like_unnamed_url(bytes, name_start, end) {
+            let tok_end: u64 = name_start
+            while tok_end < end && !is_ascii_ws(bytes[tok_end]) {
+                tok_end += 1u64
+            }
+            fail Pep508Error {
+                kind: .UnsupportedUnnamedUrl,
+                span: Span.new(name_start, tok_end),
+                message: "URL requirement must be preceded by a package name (e.g., `pkg @ https://...`)",
+            }
+        }
+        fail Pep508Error {
+            kind: .UnexpectedToken,
+            span: Span.new(pos, pos + 1u64),
+            message: "expected '@', '(', version specifier operator, ';', or end of input",
+        }
+    }
+
+    // Reject bare archive names like `requests-2.26.0.tar.gz` without `@` (matching `uv-pep508`).
+    if version_or_url is .None && looks_like_archive_bytes(bytes, name_start, name_end) {
+        fail Pep508Error {
+            kind: .UnsupportedUnnamedUrl,
+            span: Span.new(name_start, name_end),
+            message: "URL requirement must be preceded by a package name (e.g., `pkg @ /path/to/archive`)",
+        }
+    }
+
+    skip_marker_ws(bytes, mut pos, end)
+
+    // 4. Optional environment marker after `;`.
+    let marker: Option<MarkerTree> = if pos < end && bytes[pos] == 59u8 { // ';'
+        pos += 1u64
+        let m: MarkerTree = parse_marker_bounds(bytes, pos, end)?
+        pos = end
+        .Some(move m)
+    } else {
+        .None
+    }
+
+    skip_marker_ws(bytes, mut pos, end)
+    if pos < end {
+        fail Pep508Error {
+            kind: .UnexpectedToken,
+            span: Span.new(pos, end),
+            message: "unexpected trailing characters after dependency specification",
+        }
+    }
+
+    Requirement {
+        name: move name,
+        extras: move extras,
+        version_or_url: move version_or_url,
+        marker: move marker,
+    }
+}
+
+/// Strips inline `# ...` comments from a logical `requirements.txt` line when `#` is outside
+/// quotes and preceded by horizontal whitespace (or at column 0), preserving URL `#fragment`s
+/// like `#sha1=...` and `#egg=...`.
+priv fn strip_requirements_comment(line: str) -> str {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len()
+    let quote: u8 = 0u8
+    let cut: u64 = n
+
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+        } else if b == 39u8 || b == 34u8 {
+            quote = b
+        } else if b == 35u8 { // '#'
+            if i == 0u64 || is_hws(bytes[i - 1u64]) {
+                cut = i
+                break
+            }
+        }
+    }
+
+    let (s, e): (u64, u64) = trim_ascii_bounds(bytes, 0u64, cut)
+    if s >= e {
+        return ""
+    }
+    line[s..e].clone()
+}
+
+/// Parses a `requirements.txt` file string into a list of PEP 508 `Requirement`s.
+///
+/// Handles:
+/// - Blank and whitespace-only lines (ignored).
+/// - Full-line `#` comments and inline ` #` comments outside quotes (while preserving URL
+///   fragments such as `#sha1=...` and `#egg=...`).
+/// - Backslash (`\`) line continuations across `\n` and `\r\n` line endings, reporting the
+///   1-based starting line number of any failing logical requirement.
+pub fn parse_requirements_txt(content: str) -> Vec<Requirement> fails { RequirementsTxtError } {
+    let bytes: [u8] = content
+    let n: u64 = bytes.len()
+    let out: Vec<Requirement> = []
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let line_no: u64 = 1u64
+    let logical_start_line: u64 = 1u64
+    let in_continuation: bool = false
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && bytes[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && bytes[pos] == 10u8 {
+            pos += 1u64
+        }
+        // Strip trailing `\r` for CRLF line endings.
+        if line_end > line_start && bytes[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+
+        if !in_continuation {
+            logical_start_line = line_no
+        }
+
+        // Check for trailing backslash line continuation (only when not a full-line comment).
+        let (ts, te): (u64, u64) = trim_ascii_bounds(bytes, line_start, line_end)
+        let is_comment_line: bool = !in_continuation && ts < te && bytes[ts] == 35u8
+
+        if !is_comment_line && line_end > line_start && bytes[line_end - 1u64] == 92u8 { // '\\'
+            // Count consecutive trailing backslashes: odd count means continuation.
+            let bs_count: u64 = 0u64
+            let k: u64 = line_end
+            while k > line_start && bytes[k - 1u64] == 92u8 {
+                bs_count += 1u64
+                k -= 1u64
+            }
+            if (bs_count & 1u64) == 1u64 {
+                buf.push_bytes(bytes[line_start..(line_end - 1u64)])
+                in_continuation = true
+                line_no += 1u64
+                continue
+            }
+        }
+
+        if !is_comment_line {
+            buf.push_bytes(bytes[line_start..line_end])
+        }
+        in_continuation = false
+
+        let raw_logical: str = buf.to_str() catch {
+            std.Malformed { .. } => fail RequirementsTxtError {
+                line: logical_start_line,
+                err: Pep508Error {
+                    kind: .UnexpectedToken,
+                    span: Span.new(0u64, 0u64),
+                    message: "invalid UTF-8 on requirements.txt line",
+                },
+            }
+        }
+        buf.clear()
+
+        let cleaned: str = strip_requirements_comment(raw_logical)
+        if !cleaned.is_empty() {
+            let req: Requirement = Requirement.parse(cleaned) catch {
+                Pep508Error { kind, span, message } => fail RequirementsTxtError {
+                    line: logical_start_line,
+                    err: Pep508Error { kind, span, message },
+                }
+            }
+            out.push(move req)
+        }
+
+        line_no += 1u64
+    }
+
+    // Flush any trailing continuation without a terminating newline.
+    if in_continuation && !buf.is_empty() {
+        let raw_logical: str = buf.to_str() catch {
+            std.Malformed { .. } => fail RequirementsTxtError {
+                line: logical_start_line,
+                err: Pep508Error {
+                    kind: .UnexpectedToken,
+                    span: Span.new(0u64, 0u64),
+                    message: "invalid UTF-8 on trailing requirements.txt line",
+                },
+            }
+        }
+        let cleaned: str = strip_requirements_comment(raw_logical)
+        if !cleaned.is_empty() {
+            let req: Requirement = Requirement.parse(cleaned) catch {
+                Pep508Error { kind, span, message } => fail RequirementsTxtError {
+                    line: logical_start_line,
+                    err: Pep508Error { kind, span, message },
+                }
+            }
+            out.push(move req)
+        }
+    }
+
+    out
+}

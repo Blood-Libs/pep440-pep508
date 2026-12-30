@@ -1,0 +1,500 @@
+/// Unit and conformance tests for PEP 503 package name normalization, PEP 440 version parsing,
+/// canonicalization, total ordering (ported from `uv-pep440/src/version.rs` & `pypa/packaging`),
+/// and `@budget(max_heap_allocs: 0)` zero-allocation proofs.
+namespace pep440_pep508
+
+/// Helper: unwrap `Version.parse` in tests.
+priv fn must_ver(s: str) -> Version {
+    let .Ok(v) = try Version.parse(s) else {
+        assert false
+        return Version.new(0u64, 0u64, 0u64)
+    }
+    v
+}
+
+/// Helper: unwrap `PackageName.parse` in tests.
+priv fn must_name(s: str) -> PackageName {
+    let .Ok(n) = try PackageName.parse(s) else {
+        assert false
+        return PackageName { normalized: "" }
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validators_check() -> bool {
+    let ok1: bool = is_valid_package_name("Django_Rest.Framework")
+        && is_valid_package_name("A")
+        && is_valid_package_name("foo--__..bar")
+        && !is_valid_package_name("")
+        && !is_valid_package_name("-bad")
+        && !is_valid_package_name("bad_")
+        && !is_valid_package_name("bad/name")
+    let ok2: bool = is_valid_version("1.2.3")
+        && is_valid_version("  v1!2.3.4.5a6.post7.dev8+abc.123.def  ")
+        && is_valid_version("1.0b2-346")
+        && is_valid_version("0!1.0.4+8.0")
+        && !is_valid_version("")
+        && !is_valid_version("1.2.*")
+        && !is_valid_version("1.0+_foobar")
+        && !is_valid_version("18446744073709551615")
+        && !is_valid_version("french toast")
+    let ok3: bool = is_valid_version_pattern("1.2.*")
+        && is_valid_version_pattern("2!5.6.*")
+        && !is_valid_version_pattern("1.2.*.4")
+        && !is_valid_version_pattern("1.0a1.*")
+    ok1 && ok2 && ok3
+}
+
+test "PEP 503 package name normalization and validation" {
+    let cases: [(str, str); 13] = [
+        ("Django_Rest.Framework", "django-rest-framework"),
+        ("friendly-bard", "friendly-bard"),
+        ("FRIENDLY-BARD", "friendly-bard"),
+        ("friendly.bard", "friendly-bard"),
+        ("friendly_bard", "friendly-bard"),
+        ("friendly--bard", "friendly-bard"),
+        ("FrIeNdLy-._.-bArD", "friendly-bard"),
+        ("foo--__..bar", "foo-bar"),
+        ("A", "a"),
+        ("0", "0"),
+        ("z9", "z9"),
+        ("3to2", "3to2"),
+        ("zope.interface", "zope-interface"),
+    ]
+    for i in 0u64..13u64 {
+        let (raw, want) = cases[i]
+        assert is_valid_package_name(raw)
+        let pkg: PackageName = PackageName.parse(raw)?
+        assert pkg.as_str() == want
+        assert pkg.to_str() == want
+        assert normalize_package_name(raw)? == want
+        assert pkg == PackageName.parse(want)?
+        assert std.Hash.hash(pkg) == std.Hash.hash(PackageName.parse(want)?)
+    }
+
+    // Ordering & Show
+    let a: PackageName = must_name("alpha")
+    let b: PackageName = must_name("Beta")
+    assert a < b
+    assert std.text.show(b) == "beta"
+
+    // Invalid names
+    let invalid: [str; 15] = [
+        "",
+        "-",
+        "_",
+        ".",
+        "-foo",
+        "_foo",
+        ".foo",
+        "foo-",
+        "foo_",
+        "foo.",
+        "foo bar",
+        "foo@bar",
+        "foo/bar",
+        "foo+bar",
+        "jüpyter",
+    ]
+    for i in 0u64..15u64 {
+        let s: str = invalid[i]
+        assert !is_valid_package_name(s)
+        assert (try PackageName.parse(s)).is_err()
+    }
+
+    // Error kind checks
+    let e_empty: Result<PackageName, NameError> = try PackageName.parse("")
+    assert e_empty is .Err(NameError { kind: .Empty, at: 0u64 })
+    let e_start: Result<PackageName, NameError> = try PackageName.parse("_abc")
+    assert e_start is .Err(NameError { kind: .InvalidStart { .. }, at: 0u64 })
+    let e_end: Result<PackageName, NameError> = try PackageName.parse("abc-")
+    assert e_end is .Err(NameError { kind: .InvalidEnd { .. }, at: 3u64 })
+    let e_char: Result<PackageName, NameError> = try PackageName.parse("ab@cd")
+    assert e_char is .Err(NameError { kind: .InvalidChar { .. }, at: 2u64 })
+}
+
+test "zero-allocation @budget(max_heap_allocs: 0) proof for is_valid_package_name and is_valid_version" {
+    assert zero_alloc_validators_check()
+}
+
+test "PEP 440 parsing and canonical normalization (all uv-pep440 & packaging pairs)" {
+    let pairs: [(str, str); 102] = [
+        // Dev release incarnations
+        ("1.0dev", "1.0.dev0"),
+        ("1.0.dev", "1.0.dev0"),
+        ("1.0dev1", "1.0.dev1"),
+        ("1.0-dev", "1.0.dev0"),
+        ("1.0-dev1", "1.0.dev1"),
+        ("1.0DEV", "1.0.dev0"),
+        ("1.0.DEV", "1.0.dev0"),
+        ("1.0DEV1", "1.0.dev1"),
+        ("1.0.DEV1", "1.0.dev1"),
+        ("1.0-DEV", "1.0.dev0"),
+        ("1.0-DEV1", "1.0.dev1"),
+        ("1.0_dev_2", "1.0.dev2"),
+        // Alpha incarnations
+        ("1.0a", "1.0a0"),
+        ("1.0.a", "1.0a0"),
+        ("1.0.a1", "1.0a1"),
+        ("1.0-a", "1.0a0"),
+        ("1.0-a1", "1.0a1"),
+        ("1.0alpha", "1.0a0"),
+        ("1.0.alpha", "1.0a0"),
+        ("1.0.alpha1", "1.0a1"),
+        ("1.0-alpha", "1.0a0"),
+        ("1.0-alpha1", "1.0a1"),
+        ("1.0A", "1.0a0"),
+        ("1.0.A", "1.0a0"),
+        ("1.0.A1", "1.0a1"),
+        ("1.0-A", "1.0a0"),
+        ("1.0-A1", "1.0a1"),
+        ("1.0ALPHA", "1.0a0"),
+        ("1.0.ALPHA", "1.0a0"),
+        ("1.0.ALPHA1", "1.0a1"),
+        ("1.0-ALPHA", "1.0a0"),
+        ("1.0-ALPHA1", "1.0a1"),
+        ("5_alpha789", "5a789"),
+        ("5alpha_789", "5a789"),
+        // Beta incarnations
+        ("1.0b", "1.0b0"),
+        ("1.0.b", "1.0b0"),
+        ("1.0.b1", "1.0b1"),
+        ("1.0-b", "1.0b0"),
+        ("1.0-b1", "1.0b1"),
+        ("1.0beta", "1.0b0"),
+        ("1.0.beta", "1.0b0"),
+        ("1.0.beta1", "1.0b1"),
+        ("1.0-beta", "1.0b0"),
+        ("1.0-beta1", "1.0b1"),
+        ("1.0B", "1.0b0"),
+        ("1.0.B", "1.0b0"),
+        ("1.0.B1", "1.0b1"),
+        ("1.0-B", "1.0b0"),
+        ("1.0-B1", "1.0b1"),
+        ("1.0BETA", "1.0b0"),
+        ("1.0.BETA", "1.0b0"),
+        ("1.0.BETA1", "1.0b1"),
+        ("1.0-BETA", "1.0b0"),
+        ("1.0-BETA1", "1.0b1"),
+        // RC / C / pre / preview incarnations
+        ("1.0c", "1.0rc0"),
+        ("1.0.c", "1.0rc0"),
+        ("1.0.c1", "1.0rc1"),
+        ("1.0-c", "1.0rc0"),
+        ("1.0-c1", "1.0rc1"),
+        ("1.0rc", "1.0rc0"),
+        ("1.0.rc", "1.0rc0"),
+        ("1.0.rc1", "1.0rc1"),
+        ("1.0-rc", "1.0rc0"),
+        ("1.0-rc1", "1.0rc1"),
+        ("1.0C", "1.0rc0"),
+        ("1.0RC1", "1.0rc1"),
+        ("1.0pre1", "1.0rc1"),
+        ("1.0preview1", "1.0rc1"),
+        ("1.0pre", "1.0rc0"),
+        ("1.0preview", "1.0rc0"),
+        // Post release incarnations
+        ("1.0post", "1.0.post0"),
+        ("1.0.post", "1.0.post0"),
+        ("1.0post1", "1.0.post1"),
+        ("1.0-post", "1.0.post0"),
+        ("1.0-post1", "1.0.post1"),
+        ("1.0POST", "1.0.post0"),
+        ("1.0POST1", "1.0.post1"),
+        ("1.0r", "1.0.post0"),
+        ("1.0rev", "1.0.post0"),
+        ("1.0.r1", "1.0.post1"),
+        ("1.0.rev1", "1.0.post1"),
+        ("1.0-5", "1.0.post5"),
+        ("1.0-r5", "1.0.post5"),
+        ("1.0-rev5", "1.0.post5"),
+        ("1.0b2-346", "1.0b2.post346"),
+        ("5.a-2_post-3", "5a2.post3"),
+        ("5a2post3", "5a2.post3"),
+        // Local & integer normalizations
+        ("1.0+AbC", "1.0+abc"),
+        ("5+ABC-123.4_5_xyz-MNO", "5+abc.123.4.5.xyz.mno"),
+        ("5.6.7+abc-00123", "5.6.7+abc.123"),
+        ("5.6.7+abc-foo00123", "5.6.7+abc.foo00123"),
+        ("5.6.7+abc-00123a", "5.6.7+abc.00123a"),
+        ("1.01", "1.1"),
+        ("1.0a05", "1.0a5"),
+        ("1.0b07", "1.0b7"),
+        ("1.0c056", "1.0rc56"),
+        ("1.0rc09", "1.0rc9"),
+        ("1.0.post000", "1.0.post0"),
+        ("1.1.dev09000", "1.1.dev9000"),
+        ("00!1.2", "1.2"),
+        ("0100!0.0", "100!0.0"),
+        ("   v1.0\t\n", "1.0"),
+    ]
+    for i in 0u64..102u64 {
+        let (raw, canonical) = pairs[i]
+        assert is_valid_version(raw)
+        let v: Version = Version.parse(raw)?
+        let norm: Version = Version.parse(canonical)?
+        assert v == norm
+        assert v.to_canonical() == canonical
+        assert norm.to_canonical() == canonical
+        assert std.text.show(v) == canonical
+    }
+}
+
+test "PEP 440 full 54-version total ordering chain (uv-pep440 VERSIONS_ALL)" {
+    let ordered: [str; 54] = [
+        // Implicit epoch 0
+        "1.0.dev456",
+        "1.0a1",
+        "1.0a2.dev456",
+        "1.0a12.dev456",
+        "1.0a12",
+        "1.0b1.dev456",
+        "1.0b2",
+        "1.0b2.post345.dev456",
+        "1.0b2.post345",
+        "1.0b2-346",
+        "1.0c1.dev456",
+        "1.0c1",
+        "1.0rc2",
+        "1.0c3",
+        "1.0",
+        "1.0.post456.dev34",
+        "1.0.post456",
+        "1.1.dev1",
+        "1.2+123abc",
+        "1.2+123abc456",
+        "1.2+abc",
+        "1.2+abc123",
+        "1.2+abc123def",
+        "1.2+1234.abc",
+        "1.2+123456",
+        "1.2.r32+123456",
+        "1.2.rev33+123456",
+        // Explicit epoch 1
+        "1!1.0.dev456",
+        "1!1.0a1",
+        "1!1.0a2.dev456",
+        "1!1.0a12.dev456",
+        "1!1.0a12",
+        "1!1.0b1.dev456",
+        "1!1.0b2",
+        "1!1.0b2.post345.dev456",
+        "1!1.0b2.post345",
+        "1!1.0b2-346",
+        "1!1.0c1.dev456",
+        "1!1.0c1",
+        "1!1.0rc2",
+        "1!1.0c3",
+        "1!1.0",
+        "1!1.0.post456.dev34",
+        "1!1.0.post456",
+        "1!1.1.dev1",
+        "1!1.2+123abc",
+        "1!1.2+123abc456",
+        "1!1.2+abc",
+        "1!1.2+abc123",
+        "1!1.2+abc123def",
+        "1!1.2+1234.abc",
+        "1!1.2+123456",
+        "1!1.2.r32+123456",
+        "1!1.2.rev33+123456",
+    ]
+    let vers: Vec<Version> = Vec.with_capacity<Version>(54u64)
+    for i in 0u64..54u64 {
+        vers.push(Version.parse(ordered[i])?)
+    }
+    for i in 0u64..54u64 {
+        assert std.Ord.cmp(vers[i], vers[i]) == .Equal
+        assert vers[i] == vers[i]
+        for j in (i + 1u64)..54u64 {
+            assert std.Ord.cmp(vers[i], vers[j]) == .Less
+            assert std.Ord.cmp(vers[j], vers[i]) == .Greater
+            assert vers[i] < vers[j]
+            assert vers[j] > vers[i]
+            assert vers[i] != vers[j]
+        }
+    }
+}
+
+test "PEP 440 subtle suffix & local ordering chain (dev/pre/post/local)" {
+    let chain: [str; 24] = [
+        "1.dev0",
+        "1.0.dev456",
+        "1.0a1.dev1",
+        "1.0a1",
+        "1.0a1+abc",
+        "1.0a1+1",
+        "1.0a1.post1.dev1",
+        "1.0a1.post1",
+        "1.0a2.dev456",
+        "1.0a12.dev456",
+        "1.0a12",
+        "1.0b1.dev456",
+        "1.0b2",
+        "1.0b2.post345.dev456",
+        "1.0b2.post345",
+        "1.0rc1.dev456",
+        "1.0rc1",
+        "1.0",
+        "1.0+abc.5",
+        "1.0+abc.7",
+        "1.0+5",
+        "1.0.post456.dev34",
+        "1.0.post456",
+        "1.0.15",
+    ]
+    let vers: Vec<Version> = Vec.with_capacity<Version>(24u64)
+    for i in 0u64..24u64 {
+        vers.push(Version.parse(chain[i])?)
+    }
+    for i in 0u64..24u64 {
+        for j in (i + 1u64)..24u64 {
+            assert vers[i] < vers[j]
+            assert vers[j] > vers[i]
+        }
+    }
+}
+
+test "PEP 440 zero-padding equality, trailing-zero preservation, local u64 limits, and helpers" {
+    let v1: Version = must_ver("1.0")
+    let v2: Version = must_ver("1.0.0")
+    let v3: Version = must_ver("0!1.0.0.0")
+    assert v1 == v2
+    assert v2 == v3
+    assert std.Hash.hash(v1) == std.Hash.hash(v2)
+    assert std.Hash.hash(v2) == std.Hash.hash(v3)
+    // Preserve trailing zeros in canonical formatting
+    assert v1.to_canonical() == "1.0"
+    assert v2.to_canonical() == "1.0.0"
+    assert v3.to_canonical() == "1.0.0.0"
+
+    // Local segment u64.MAX fits as Int, u64.MAX+1 falls back to Str (Int > Str!)
+    let v_int_max: Version = must_ver("5+18446744073709551615.abc")
+    let v_str_big: Version = must_ver("5+18446744073709551616.abc")
+    assert v_int_max.local[0u64] == .Int(18446744073709551615u64)
+    assert v_str_big.local[0u64] == .Str("18446744073709551616")
+    assert v_int_max > v_str_big
+
+    // Predicates and helpers
+    let v_full: Version = must_ver("2!1.2.3a4.post5.dev6+deadbeef.01")
+    assert v_full.epoch == 2u64
+    assert v_full.is_prerelease()
+    assert v_full.is_postrelease()
+    assert v_full.is_devrelease()
+    assert v_full.is_local()
+    assert !v_full.is_stable()
+    assert v_full.to_canonical() == "2!1.2.3a4.post5.dev6+deadbeef.1"
+    assert v_full.public_str() == "2!1.2.3a4.post5.dev6"
+    assert v_full.local_str() == .Some("deadbeef.1")
+    assert v_full.without_local().to_canonical() == "2!1.2.3a4.post5.dev6"
+    assert !v_full.without_local().is_local()
+    assert v_full.base_version().to_canonical() == "2!1.2.3"
+
+    let v_stable: Version = must_ver("1.2.3.post1")
+    assert !v_stable.is_prerelease()
+    assert v_stable.is_postrelease()
+    assert !v_stable.is_devrelease()
+    assert !v_stable.is_local()
+    assert v_stable.is_stable()
+    assert v_stable.local_str() == .None
+}
+
+test "PEP 440 invalid versions and VersionPattern edge cases" {
+    let bad_versions: [str; 26] = [
+        "",
+        "   ",
+        "a",
+        "v 5",
+        "V 5",
+        "x 5",
+        "5!",
+        "5.6./",
+        "5.6.-alpha2",
+        "5.6-",
+        "5+",
+        "5+ ",
+        "5+abc.",
+        "5+abc-",
+        "5+abc_",
+        "5+abc. ",
+        "1.0+a+",
+        "1.0++",
+        "1.0+_foobar",
+        "1.0+foo&asd",
+        "1.0+1+1",
+        "french toast",
+        "0.9.1.*",
+        "18446744073709551615",
+        "18446744073709551616",
+        "1.0a.",
+    ]
+    for i in 0u64..26u64 {
+        let s: str = bad_versions[i]
+        assert !is_valid_version(s)
+        assert (try Version.parse(s)).is_err()
+    }
+
+    // VersionPattern valid
+    let p1: VersionPattern = VersionPattern.parse("5.*")?
+    assert p1.wildcard
+    assert p1.version.to_canonical() == "5"
+    let p2: VersionPattern = VersionPattern.parse("2!5.6.*")?
+    assert p2.wildcard
+    assert p2.version.epoch == 2u64
+    assert std.text.show(p2) == "2!5.6.*"
+
+    // VersionPattern invalid
+    let bad_patterns: [str; 8] = [
+        "*",
+        "2!*",
+        "1.2.*.4",
+        "1.2.*.4.*",
+        "1.0-dev1.*",
+        "1.0a1.*",
+        "1.0.post1.*",
+        "1.0+lolwat.*",
+    ]
+    for i in 0u64..8u64 {
+        let s: str = bad_patterns[i]
+        assert !is_valid_version_pattern(s)
+        assert (try VersionPattern.parse(s)).is_err()
+    }
+}
+
+test "PEP 440 structured field verification and single-digit 0.0.0..9.9.9 sweep" {
+    let v_complex: Version = Version.parse("98765!1.2.rev33+123456")?
+    assert v_complex.epoch == 98765u64
+    assert v_complex.release.len() == 2u64
+    assert v_complex.release[0u64] == 1u64
+    assert v_complex.release[1u64] == 2u64
+    assert v_complex.pre.is_none()
+    assert v_complex.post == .Some(33u64)
+    assert v_complex.dev.is_none()
+    assert v_complex.local.len() == 1u64
+    assert v_complex.local[0u64] == .Int(123456u64)
+    assert v_complex.to_canonical() == "98765!1.2.post33+123456"
+
+    let v_combo: Version = Version.parse("1!1.0b2.post345.dev456+1234.abc")?
+    assert v_combo.epoch == 1u64
+    assert v_combo.pre == .Some(Prerelease.new(.Beta, 2u64))
+    assert v_combo.post == .Some(345u64)
+    assert v_combo.dev == .Some(456u64)
+    assert v_combo.local.len() == 2u64
+    assert v_combo.local[0u64] == .Int(1234u64)
+    assert v_combo.local[1u64] == .Str("abc")
+
+    // Sweep all 1000 single-digit major.minor.patch versions (uv-pep440 parse_version_single_digit_release)
+    for maj in 0u64..10u64 {
+        for min in 0u64..10u64 {
+            for pat in 0u64..10u64 {
+                let txt: str = "${maj}.${min}.${pat}"
+                let parsed: Version = Version.parse(txt)?
+                assert parsed == Version.new(maj, min, pat)
+                assert parsed.to_canonical() == txt
+            }
+        }
+    }
+    assert Version.parse("1.a.2")?.to_canonical() == "1a2"
+    assert Version.parse("1.2.a")?.to_canonical() == "1.2a0"
+}

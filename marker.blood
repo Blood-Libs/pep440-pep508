@@ -1,0 +1,1132 @@
+/// PEP 508 environment marker AST (`MarkerTree`), recursive-descent parser with
+/// `and > or` precedence and nesting depth bound, version-aware evaluator, and
+/// `MarkerEnvironment` presets & builder.
+namespace pep440_pep508
+
+/// Maximum allowed parenthesized nesting depth in a marker expression (matches `uv-pep508`).
+priv const MAX_MARKER_DEPTH: u64 = 32u64
+
+/// PEP 508 environment marker variables whose values are PEP 440 versions.
+@derive(Copy, Eq, Hash)
+pub enum MarkerVersionVar {
+    /// `python_version` (major.minor, e.g. `"3.12"`).
+    PythonVersion,
+    /// `python_full_version` (full version, e.g. `"3.12.0"`).
+    PythonFullVersion,
+    /// `implementation_version` (e.g. `"3.12.0"`).
+    ImplementationVersion,
+}
+
+/// Canonical PEP 508 name of a version marker variable.
+@inline
+pub fn MarkerVersionVar.as_str(v: MarkerVersionVar) -> str {
+    match v {
+        .PythonVersion => "python_version",
+        .PythonFullVersion => "python_full_version",
+        .ImplementationVersion => "implementation_version",
+    }
+}
+
+impl std.Show for MarkerVersionVar {
+    @inline
+    fn show(v: Self, mut s: str) {
+        s.push(v.as_str())
+    }
+}
+
+/// PEP 508 environment marker variables whose values are arbitrary strings.
+@derive(Copy, Eq, Hash)
+pub enum MarkerStringVar {
+    /// `os_name` (equivalent to `os.name`, e.g. `"posix"`, `"nt"`).
+    OsName,
+    /// `sys_platform` (equivalent to `sys.platform`, e.g. `"linux"`, `"darwin"`, `"win32"`).
+    SysPlatform,
+    /// `platform_machine` (equivalent to `platform.machine()`, e.g. `"x86_64"`, `"arm64"`).
+    PlatformMachine,
+    /// `platform_python_implementation` (e.g. `"CPython"`, `"PyPy"`).
+    PlatformPythonImplementation,
+    /// `platform_release` (equivalent to `platform.release()`).
+    PlatformRelease,
+    /// `platform_system` (equivalent to `platform.system()`, e.g. `"Linux"`, `"Darwin"`, `"Windows"`).
+    PlatformSystem,
+    /// `platform_version` (equivalent to `platform.version()`).
+    PlatformVersion,
+    /// `implementation_name` (equivalent to `sys.implementation.name`, e.g. `"cpython"`).
+    ImplementationName,
+}
+
+/// Canonical PEP 508 name of a string marker variable.
+@inline
+pub fn MarkerStringVar.as_str(v: MarkerStringVar) -> str {
+    match v {
+        .OsName => "os_name",
+        .SysPlatform => "sys_platform",
+        .PlatformMachine => "platform_machine",
+        .PlatformPythonImplementation => "platform_python_implementation",
+        .PlatformRelease => "platform_release",
+        .PlatformSystem => "platform_system",
+        .PlatformVersion => "platform_version",
+        .ImplementationName => "implementation_name",
+    }
+}
+
+impl std.Show for MarkerStringVar {
+    @inline
+    fn show(v: Self, mut s: str) {
+        s.push(v.as_str())
+    }
+}
+
+/// An operand in a PEP 508 marker comparison expression.
+pub enum MarkerValue {
+    /// Version-typed environment variable (`python_version`, `python_full_version`, `implementation_version`).
+    VersionVar(MarkerVersionVar),
+    /// String-typed environment variable (`os_name`, `sys_platform`, `platform_*`, `implementation_name`).
+    StringVar(MarkerStringVar),
+    /// The special `extra` variable.
+    Extra,
+    /// A single- or double-quoted literal string value.
+    Quoted(str),
+}
+
+impl std.Eq for MarkerValue {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.VersionVar(x), .VersionVar(y)) => x == y,
+            (.StringVar(x), .StringVar(y)) => x == y,
+            (.Extra, .Extra) => true,
+            (.Quoted(x), .Quoted(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Appends a PEP 508 quoted string literal using single quotes (or double quotes if `val` contains `'`).
+priv fn push_quoted(mut s: str, val: str) {
+    let q: u8 = if val.contains("'") { 34u8 } else { 39u8 }
+    s.push_byte(q)
+    s.push(val)
+    s.push_byte(q)
+}
+
+impl std.Show for MarkerValue {
+    fn show(v: Self, mut s: str) {
+        match v {
+            .VersionVar(k) => s.push(k.as_str()),
+            .StringVar(k) => s.push(k.as_str()),
+            .Extra => s.push("extra"),
+            .Quoted(lit) => push_quoted(mut s, lit),
+        }
+    }
+}
+
+/// All 10 PEP 508 marker comparison operators.
+@derive(Copy, Eq, Hash)
+pub enum MarkerOp {
+    /// `==`
+    Equal,
+    /// `!=`
+    NotEqual,
+    /// `<`
+    LessThan,
+    /// `<=`
+    LessThanEqual,
+    /// `>`
+    GreaterThan,
+    /// `>=`
+    GreaterThanEqual,
+    /// `~=`
+    TildeEqual,
+    /// `===`
+    ArbitraryEqual,
+    /// `in`
+    In,
+    /// `not in`
+    NotIn,
+}
+
+/// Canonical spelling of `MarkerOp`.
+@inline
+pub fn MarkerOp.as_str(op: MarkerOp) -> str {
+    match op {
+        .Equal => "==",
+        .NotEqual => "!=",
+        .LessThan => "<",
+        .LessThanEqual => "<=",
+        .GreaterThan => ">",
+        .GreaterThanEqual => ">=",
+        .TildeEqual => "~=",
+        .ArbitraryEqual => "===",
+        .In => "in",
+        .NotIn => "not in",
+    }
+}
+
+/// Maps `MarkerOp` to a PEP 440 `Operator` when applicable (`None` for `in` / `not in`).
+@inline
+priv fn MarkerOp.to_pep440_op(op: MarkerOp) -> Option<Operator> {
+    match op {
+        .Equal => .Some(.Equal),
+        .NotEqual => .Some(.NotEqual),
+        .LessThan => .Some(.LessThan),
+        .LessThanEqual => .Some(.LessThanEqual),
+        .GreaterThan => .Some(.GreaterThan),
+        .GreaterThanEqual => .Some(.GreaterThanEqual),
+        .TildeEqual => .Some(.TildeEqual),
+        .ArbitraryEqual => .Some(.ArbitraryEqual),
+        .In | .NotIn => .None,
+    }
+}
+
+/// Swaps the direction of an ordered comparison operator (for `"3.9" < python_version` -> `python_version > "3.9"`).
+@inline
+priv fn MarkerOp.flip_ordered(op: MarkerOp) -> MarkerOp {
+    match op {
+        .LessThan => .GreaterThan,
+        .LessThanEqual => .GreaterThanEqual,
+        .GreaterThan => .LessThan,
+        .GreaterThanEqual => .LessThanEqual,
+        other => other,
+    }
+}
+
+impl std.Show for MarkerOp {
+    @inline
+    fn show(op: Self, mut s: str) {
+        s.push(op.as_str())
+    }
+}
+
+/// An atomic PEP 508 comparison (`lhs op rhs`), e.g. `python_version < "3.12"`.
+pub struct MarkerComparison {
+    /// Left-hand operand.
+    pub lhs: MarkerValue
+    /// Comparison operator.
+    pub op: MarkerOp
+    /// Right-hand operand.
+    pub rhs: MarkerValue
+}
+
+impl std.Eq for MarkerComparison {
+    fn eq(a: Self, b: Self) -> bool {
+        a.lhs == b.lhs && a.op == b.op && a.rhs == b.rhs
+    }
+}
+
+impl std.Show for MarkerComparison {
+    fn show(c: Self, mut s: str) {
+        std.Show.show(c.lhs, mut s)
+        s.push_byte(' ')
+        s.push(c.op.as_str())
+        s.push_byte(' ')
+        std.Show.show(c.rhs, mut s)
+    }
+}
+
+/// Boolean AST representing a PEP 508 environment marker expression.
+///
+/// Precedence follows PEP 508: `and` binds tighter than `or`, with arbitrary parenthesization
+/// up to depth 32.
+pub enum MarkerTree {
+    /// Atomic comparison (`lhs op rhs`).
+    Expr(MarkerComparison),
+    /// Logical conjunction (`left and right`).
+    And { pub left: MarkerTree, pub right: MarkerTree },
+    /// Logical disjunction (`left or right`).
+    Or { pub left: MarkerTree, pub right: MarkerTree },
+}
+
+impl std.Eq for MarkerTree {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Expr(x), .Expr(y)) => x == y,
+            (.And { left: l1, right: r1 }, .And { left: l2, right: r2 }) => l1 == l2 && r1 == r2,
+            (.Or { left: l1, right: r1 }, .Or { left: l2, right: r2 }) => l1 == l2 && r1 == r2,
+            _ => false,
+        }
+    }
+}
+
+/// Formats `tree` into `s`, parenthesizing `Or` children inside `And` to preserve semantics.
+priv fn push_marker_tree(tree: MarkerTree, mut s: str, parent_is_and: bool) {
+    match tree {
+        .Expr(cmp) => std.Show.show(cmp, mut s),
+        .And { left, right } => {
+            push_marker_tree(left, mut s, true)
+            s.push(" and ")
+            push_marker_tree(right, mut s, true)
+        }
+        .Or { left, right } => {
+            if parent_is_and {
+                s.push_byte('(')
+            }
+            push_marker_tree(left, mut s, false)
+            s.push(" or ")
+            push_marker_tree(right, mut s, false)
+            if parent_is_and {
+                s.push_byte(')')
+            }
+        }
+    }
+}
+
+/// Returns the canonical PEP 508 string formatting of `tree`.
+pub fn MarkerTree.to_str(tree: MarkerTree) -> str {
+    let s: str = ""
+    push_marker_tree(tree, mut s, false)
+    s
+}
+
+impl std.Show for MarkerTree {
+    @inline
+    fn show(tree: Self, mut s: str) {
+        push_marker_tree(tree, mut s, false)
+    }
+}
+
+/// Runtime Python environment snapshot used to evaluate PEP 508 environment markers.
+pub struct MarkerEnvironment {
+    /// `os_name` (e.g., `"posix"`, `"nt"`).
+    pub os_name: str
+    /// `sys_platform` (e.g., `"linux"`, `"darwin"`, `"win32"`).
+    pub sys_platform: str
+    /// `platform_machine` (e.g., `"x86_64"`, `"arm64"`, `"AMD64"`).
+    pub platform_machine: str
+    /// `platform_python_implementation` (e.g., `"CPython"`, `"PyPy"`).
+    pub platform_python_implementation: str
+    /// `platform_release` (e.g., `"6.8.0"`, `"23.6.0"`, `"11"`).
+    pub platform_release: str
+    /// `platform_system` (e.g., `"Linux"`, `"Darwin"`, `"Windows"`).
+    pub platform_system: str
+    /// `platform_version` (e.g., `"#1 SMP"`, `"10.0.22631"`).
+    pub platform_version: str
+    /// Parsed `python_version` (PEP 440 `Version`, e.g., `3.12`).
+    pub python_version: Version
+    /// Raw string representation of `python_version` (e.g., `"3.12"`).
+    pub python_version_str: str
+    /// Parsed `python_full_version` (PEP 440 `Version`, e.g., `3.12.0`).
+    pub python_full_version: Version
+    /// Raw string representation of `python_full_version` (e.g., `"3.12.0"`).
+    pub python_full_version_str: str
+    /// `implementation_name` (e.g., `"cpython"`, `"pypy"`).
+    pub implementation_name: str
+    /// Parsed `implementation_version` (PEP 440 `Version`, e.g., `3.12.0`).
+    pub implementation_version: Version
+    /// Raw string representation of `implementation_version` (e.g., `"3.12.0"`).
+    pub implementation_version_str: str
+}
+
+/// Customizable builder for `MarkerEnvironment` with sensible Python 3.12 Linux defaults.
+pub struct MarkerEnvironmentBuilder {
+    pub os_name: str = "posix"
+    pub sys_platform: str = "linux"
+    pub platform_machine: str = "x86_64"
+    pub platform_python_implementation: str = "CPython"
+    pub platform_release: str = "6.8.0"
+    pub platform_system: str = "Linux"
+    pub platform_version: str = "#1 SMP"
+    pub python_version: str = "3.12"
+    pub python_full_version: str = "3.12.0"
+    pub implementation_name: str = "cpython"
+    pub implementation_version: str = "3.12.0"
+}
+
+/// Builds a validated `MarkerEnvironment`, parsing `python_version`, `python_full_version`,
+/// and `implementation_version` as PEP 440 versions.
+pub fn MarkerEnvironmentBuilder.build(b: MarkerEnvironmentBuilder) -> MarkerEnvironment fails { VersionError } {
+    let py_ver: Version = Version.parse(b.python_version)?
+    let py_full: Version = Version.parse(b.python_full_version)?
+    let impl_ver: Version = Version.parse(b.implementation_version)?
+    MarkerEnvironment {
+        os_name: b.os_name.clone(),
+        sys_platform: b.sys_platform.clone(),
+        platform_machine: b.platform_machine.clone(),
+        platform_python_implementation: b.platform_python_implementation.clone(),
+        platform_release: b.platform_release.clone(),
+        platform_system: b.platform_system.clone(),
+        platform_version: b.platform_version.clone(),
+        python_version: move py_ver,
+        python_version_str: b.python_version.clone(),
+        python_full_version: move py_full,
+        python_full_version_str: b.python_full_version.clone(),
+        implementation_name: b.implementation_name.clone(),
+        implementation_version: move impl_ver,
+        implementation_version_str: b.implementation_version.clone(),
+    }
+}
+
+/// Preset environment for Linux `x86_64` running CPython 3.12.0.
+pub fn MarkerEnvironment.linux_x86_64_py312() -> MarkerEnvironment {
+    MarkerEnvironment {
+        os_name: "posix",
+        sys_platform: "linux",
+        platform_machine: "x86_64",
+        platform_python_implementation: "CPython",
+        platform_release: "6.8.0",
+        platform_system: "Linux",
+        platform_version: "#1 SMP",
+        python_version: Version.from_release([3u64, 12u64]),
+        python_version_str: "3.12",
+        python_full_version: Version.new(3u64, 12u64, 0u64),
+        python_full_version_str: "3.12.0",
+        implementation_name: "cpython",
+        implementation_version: Version.new(3u64, 12u64, 0u64),
+        implementation_version_str: "3.12.0",
+    }
+}
+
+/// Preset environment for macOS `arm64` (Apple Silicon) running CPython 3.12.0.
+pub fn MarkerEnvironment.macos_arm64_py312() -> MarkerEnvironment {
+    MarkerEnvironment {
+        os_name: "posix",
+        sys_platform: "darwin",
+        platform_machine: "arm64",
+        platform_python_implementation: "CPython",
+        platform_release: "23.6.0",
+        platform_system: "Darwin",
+        platform_version: "Darwin Kernel Version 23.6.0",
+        python_version: Version.from_release([3u64, 12u64]),
+        python_version_str: "3.12",
+        python_full_version: Version.new(3u64, 12u64, 0u64),
+        python_full_version_str: "3.12.0",
+        implementation_name: "cpython",
+        implementation_version: Version.new(3u64, 12u64, 0u64),
+        implementation_version_str: "3.12.0",
+    }
+}
+
+/// Preset environment for Windows `x86_64` (`AMD64`) running CPython 3.12.0.
+pub fn MarkerEnvironment.windows_x86_64_py312() -> MarkerEnvironment {
+    MarkerEnvironment {
+        os_name: "nt",
+        sys_platform: "win32",
+        platform_machine: "AMD64",
+        platform_python_implementation: "CPython",
+        platform_release: "11",
+        platform_system: "Windows",
+        platform_version: "10.0.22631",
+        python_version: Version.from_release([3u64, 12u64]),
+        python_version_str: "3.12",
+        python_full_version: Version.new(3u64, 12u64, 0u64),
+        python_full_version_str: "3.12.0",
+        implementation_name: "cpython",
+        implementation_version: Version.new(3u64, 12u64, 0u64),
+        implementation_version_str: "3.12.0",
+    }
+}
+
+/// Returns a copy of `env` with updated `python_version`.
+pub fn MarkerEnvironment.with_python_version(
+    env: MarkerEnvironment,
+    ver_str: str,
+) -> MarkerEnvironment fails { VersionError } {
+    let v: Version = Version.parse(ver_str)?
+    MarkerEnvironment {
+        python_version: move v,
+        python_version_str: ver_str.clone(),
+        ..env.clone()
+    }
+}
+
+/// Returns a copy of `env` with updated `python_full_version`.
+pub fn MarkerEnvironment.with_python_full_version(
+    env: MarkerEnvironment,
+    ver_str: str,
+) -> MarkerEnvironment fails { VersionError } {
+    let v: Version = Version.parse(ver_str)?
+    MarkerEnvironment {
+        python_full_version: move v,
+        python_full_version_str: ver_str.clone(),
+        ..env.clone()
+    }
+}
+
+/// Returns a copy of `env` with updated `implementation_version`.
+pub fn MarkerEnvironment.with_implementation_version(
+    env: MarkerEnvironment,
+    ver_str: str,
+) -> MarkerEnvironment fails { VersionError } {
+    let v: Version = Version.parse(ver_str)?
+    MarkerEnvironment {
+        implementation_version: move v,
+        implementation_version_str: ver_str.clone(),
+        ..env.clone()
+    }
+}
+
+/// Returns a copy of `env` with updated `sys_platform`.
+pub fn MarkerEnvironment.with_sys_platform(env: MarkerEnvironment, val: str) -> MarkerEnvironment {
+    MarkerEnvironment { sys_platform: val.clone(), ..env.clone() }
+}
+
+/// Returns a copy of `env` with updated `os_name`.
+pub fn MarkerEnvironment.with_os_name(env: MarkerEnvironment, val: str) -> MarkerEnvironment {
+    MarkerEnvironment { os_name: val.clone(), ..env.clone() }
+}
+
+/// Returns a copy of `env` with updated `platform_machine`.
+pub fn MarkerEnvironment.with_platform_machine(env: MarkerEnvironment, val: str) -> MarkerEnvironment {
+    MarkerEnvironment { platform_machine: val.clone(), ..env.clone() }
+}
+
+/// Returns a copy of `env` with updated `platform_system`.
+pub fn MarkerEnvironment.with_platform_system(env: MarkerEnvironment, val: str) -> MarkerEnvironment {
+    MarkerEnvironment { platform_system: val.clone(), ..env.clone() }
+}
+
+/// Returns a copy of `env` with updated `platform_release`.
+pub fn MarkerEnvironment.with_platform_release(env: MarkerEnvironment, val: str) -> MarkerEnvironment {
+    MarkerEnvironment { platform_release: val.clone(), ..env.clone() }
+}
+
+/// Returns a copy of `env` with updated `platform_version`.
+pub fn MarkerEnvironment.with_platform_version(env: MarkerEnvironment, val: str) -> MarkerEnvironment {
+    MarkerEnvironment { platform_version: val.clone(), ..env.clone() }
+}
+
+/// Returns a copy of `env` with updated `platform_python_implementation`.
+pub fn MarkerEnvironment.with_platform_python_implementation(
+    env: MarkerEnvironment,
+    val: str,
+) -> MarkerEnvironment {
+    MarkerEnvironment { platform_python_implementation: val.clone(), ..env.clone() }
+}
+
+/// Returns a copy of `env` with updated `implementation_name`.
+pub fn MarkerEnvironment.with_implementation_name(env: MarkerEnvironment, val: str) -> MarkerEnvironment {
+    MarkerEnvironment { implementation_name: val.clone(), ..env.clone() }
+}
+
+/// Looks up a string-typed variable value in `env`.
+@inline
+pub fn MarkerEnvironment.get_string(env: MarkerEnvironment, key: MarkerStringVar) -> view str {
+    match key {
+        .OsName => env.os_name,
+        .SysPlatform => env.sys_platform,
+        .PlatformMachine => env.platform_machine,
+        .PlatformPythonImplementation => env.platform_python_implementation,
+        .PlatformRelease => env.platform_release,
+        .PlatformSystem => env.platform_system,
+        .PlatformVersion => env.platform_version,
+        .ImplementationName => env.implementation_name,
+    }
+}
+
+/// Looks up a version-typed variable value in `env`.
+@inline
+pub fn MarkerEnvironment.get_version(env: MarkerEnvironment, key: MarkerVersionVar) -> view Version {
+    match key {
+        .PythonVersion => env.python_version,
+        .PythonFullVersion => env.python_full_version,
+        .ImplementationVersion => env.implementation_version,
+    }
+}
+
+/// Looks up the raw string form of a version-typed variable in `env`.
+@inline
+pub fn MarkerEnvironment.get_version_str(env: MarkerEnvironment, key: MarkerVersionVar) -> view str {
+    match key {
+        .PythonVersion => env.python_version_str,
+        .PythonFullVersion => env.python_full_version_str,
+        .ImplementationVersion => env.implementation_version_str,
+    }
+}
+
+// ============================================================================
+// Recursive-descent PEP 508 Environment Marker Parser
+// ============================================================================
+
+/// Skips ASCII whitespace advancing `pos` up to `end`.
+@inline
+priv fn skip_marker_ws(bytes: [u8], mut pos: u64, end: u64) {
+    while pos < end && is_ascii_ws(bytes[pos]) {
+        pos += 1u64
+    }
+}
+
+/// Resolves an unquoted marker variable identifier `bytes[start..end]`.
+priv fn parse_marker_ident(bytes: [u8], start: u64, end: u64) -> Option<MarkerValue> {
+    if slice_eq_str(bytes, start, end, "python_version") {
+        return .Some(.VersionVar(.PythonVersion))
+    }
+    if slice_eq_str(bytes, start, end, "python_full_version") {
+        return .Some(.VersionVar(.PythonFullVersion))
+    }
+    if slice_eq_str(bytes, start, end, "implementation_version") {
+        return .Some(.VersionVar(.ImplementationVersion))
+    }
+    if slice_eq_str(bytes, start, end, "os_name") || slice_eq_str(bytes, start, end, "os.name") {
+        return .Some(.StringVar(.OsName))
+    }
+    if slice_eq_str(bytes, start, end, "sys_platform") || slice_eq_str(bytes, start, end, "sys.platform") {
+        return .Some(.StringVar(.SysPlatform))
+    }
+    if slice_eq_str(bytes, start, end, "platform_machine") || slice_eq_str(bytes, start, end, "platform.machine") {
+        return .Some(.StringVar(.PlatformMachine))
+    }
+    if slice_eq_str(bytes, start, end, "platform_python_implementation")
+        || slice_eq_str(bytes, start, end, "platform.python_implementation")
+        || slice_eq_str(bytes, start, end, "python_implementation")
+    {
+        return .Some(.StringVar(.PlatformPythonImplementation))
+    }
+    if slice_eq_str(bytes, start, end, "platform_release") {
+        return .Some(.StringVar(.PlatformRelease))
+    }
+    if slice_eq_str(bytes, start, end, "platform_system") {
+        return .Some(.StringVar(.PlatformSystem))
+    }
+    if slice_eq_str(bytes, start, end, "platform_version") || slice_eq_str(bytes, start, end, "platform.version") {
+        return .Some(.StringVar(.PlatformVersion))
+    }
+    if slice_eq_str(bytes, start, end, "implementation_name") {
+        return .Some(.StringVar(.ImplementationName))
+    }
+    if slice_eq_str(bytes, start, end, "extra") {
+        return .Some(.Extra)
+    }
+    .None
+}
+
+/// Parses one marker operand (a single/double quoted string or a PEP 508 marker variable).
+priv fn parse_marker_value(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+) -> MarkerValue fails { Pep508Error } {
+    skip_marker_ws(bytes, mut pos, end)
+    if pos >= end {
+        fail Pep508Error {
+            kind: .InvalidMarkerValue,
+            span: Span.new(pos, pos),
+            message: "expected marker value, found end of input",
+        }
+    }
+
+    let b: u8 = bytes[pos]
+    if b == 39u8 || b == 34u8 { // '\'' or '"'
+        let q_start: u64 = pos
+        pos += 1u64
+        let content_start: u64 = pos
+        while pos < end && bytes[pos] != b {
+            pos += 1u64
+        }
+        if pos >= end {
+            fail Pep508Error {
+                kind: .UnclosedQuote,
+                span: Span.new(q_start, end),
+                message: "unterminated quoted string in marker expression",
+            }
+        }
+        let lit: str = std.text.from_utf8_slice(bytes[content_start..pos]) catch {
+            std.Malformed { .. } => fail Pep508Error {
+                kind: .InvalidMarkerValue,
+                span: Span.new(q_start, pos + 1u64),
+                message: "invalid UTF-8 inside marker string literal",
+            }
+        }
+        pos += 1u64
+        return .Quoted(lit)
+    }
+
+    let start: u64 = pos
+    while pos < end {
+        let ch: u8 = bytes[pos]
+        if is_ascii_ws(ch) || is_op_char(ch) || ch == 41u8 || ch == 40u8 || ch == 39u8 || ch == 34u8 {
+            break
+        }
+        pos += 1u64
+    }
+    if pos == start {
+        fail Pep508Error {
+            kind: .InvalidMarkerValue,
+            span: Span.new(start, start + 1u64),
+            message: "expected a quoted string or valid marker variable",
+        }
+    }
+    match parse_marker_ident(bytes, start, pos) {
+        .Some(v) => v,
+        .None => fail Pep508Error {
+            kind: .InvalidMarkerValue,
+            span: Span.new(start, pos),
+            message: "unknown marker variable or unquoted value",
+        },
+    }
+}
+
+/// Parses a PEP 508 marker operator (`<=`, `<`, `!=`, `==`, `>=`, `>`, `~=`, `===`, `in`, `not in`).
+priv fn parse_marker_op(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+) -> MarkerOp fails { Pep508Error } {
+    skip_marker_ws(bytes, mut pos, end)
+    if pos >= end {
+        fail Pep508Error {
+            kind: .MissingMarkerOperator,
+            span: Span.new(pos, pos),
+            message: "expected marker comparison operator, found end of input",
+        }
+    }
+
+    let start: u64 = pos
+    if is_op_char(bytes[pos]) {
+        while pos < end && is_op_char(bytes[pos]) {
+            pos += 1u64
+        }
+        if slice_eq_str(bytes, start, pos, "==") { return .Equal }
+        if slice_eq_str(bytes, start, pos, "!=") { return .NotEqual }
+        if slice_eq_str(bytes, start, pos, "<") { return .LessThan }
+        if slice_eq_str(bytes, start, pos, "<=") { return .LessThanEqual }
+        if slice_eq_str(bytes, start, pos, ">") { return .GreaterThan }
+        if slice_eq_str(bytes, start, pos, ">=") { return .GreaterThanEqual }
+        if slice_eq_str(bytes, start, pos, "~=") { return .TildeEqual }
+        if slice_eq_str(bytes, start, pos, "===") { return .ArbitraryEqual }
+        fail Pep508Error {
+            kind: .InvalidMarkerOperator,
+            span: Span.new(start, pos),
+            message: "invalid marker operator (expected ==, !=, <, <=, >, >=, ~=, ===, in, or not in)",
+        }
+    }
+
+    if is_ascii_alpha(bytes[pos]) {
+        while pos < end {
+            let ch: u8 = bytes[pos]
+            if is_ascii_ws(ch) || ch == 39u8 || ch == 34u8 || ch == 40u8 || ch == 41u8 {
+                break
+            }
+            pos += 1u64
+        }
+        if slice_eq_str(bytes, start, pos, "in") {
+            return .In
+        }
+        if slice_eq_str(bytes, start, pos, "not") {
+            if pos >= end || !is_ascii_ws(bytes[pos]) {
+                fail Pep508Error {
+                    kind: .InvalidMarkerOperator,
+                    span: Span.new(start, pos),
+                    message: "expected whitespace and 'in' after 'not'",
+                }
+            }
+            skip_marker_ws(bytes, mut pos, end)
+            let in_start: u64 = pos
+            while pos < end {
+                let ch: u8 = bytes[pos]
+                if is_ascii_ws(ch) || ch == 39u8 || ch == 34u8 || ch == 40u8 || ch == 41u8 {
+                    break
+                }
+                pos += 1u64
+            }
+            if slice_eq_str(bytes, in_start, pos, "in") {
+                return .NotIn
+            }
+            fail Pep508Error {
+                kind: .InvalidMarkerOperator,
+                span: Span.new(in_start, if pos > in_start { pos } else { end }),
+                message: "expected 'in' after 'not'",
+            }
+        }
+        fail Pep508Error {
+            kind: .InvalidMarkerOperator,
+            span: Span.new(start, pos),
+            message: "invalid marker operator (expected ==, !=, <, <=, >, >=, ~=, ===, in, or not in)",
+        }
+    }
+
+    fail Pep508Error {
+        kind: .InvalidMarkerOperator,
+        span: Span.new(start, start + 1u64),
+        message: "expected a valid marker comparison operator",
+    }
+}
+
+/// Checks if the next keyword at `pos` is `kw` (`"and"` or `"or"`), followed by whitespace or `'('`.
+/// If so, advances `pos` past `kw` and returns `true`.
+priv fn eat_marker_keyword(bytes: [u8], mut pos: u64, end: u64, kw: str) -> bool {
+    skip_marker_ws(bytes, mut pos, end)
+    let kb: [u8] = kw
+    let klen: u64 = kb.len()
+    if pos + klen > end {
+        return false
+    }
+    if !starts_with_bytes(bytes, pos, kb) {
+        return false
+    }
+    let after: u64 = pos + klen
+    if after < end && !is_ascii_ws(bytes[after]) && bytes[after] != 40u8 {
+        return false
+    }
+    pos = after
+    true
+}
+
+/// Parses an atomic marker expression: `'(' marker_or ')' | value op value`.
+priv fn parse_marker_atom(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+    depth: u64,
+) -> MarkerTree fails { Pep508Error } {
+    skip_marker_ws(bytes, mut pos, end)
+    if pos < end && bytes[pos] == 40u8 { // '('
+        if depth >= MAX_MARKER_DEPTH {
+            fail Pep508Error {
+                kind: .MarkerNestingTooDeep,
+                span: Span.new(pos, pos + 1u64),
+                message: "exceeded maximum marker nesting depth of 32",
+            }
+        }
+        let open_pos: u64 = pos
+        pos += 1u64
+        let inner: MarkerTree = parse_marker_or(bytes, mut pos, end, depth + 1u64)?
+        skip_marker_ws(bytes, mut pos, end)
+        if pos >= end || bytes[pos] != 41u8 { // ')'
+            fail Pep508Error {
+                kind: .UnclosedMarkerParen,
+                span: Span.new(open_pos, open_pos + 1u64),
+                message: "expected closing ')' for parenthesized marker expression",
+            }
+        }
+        pos += 1u64
+        return inner
+    }
+
+    let lhs: MarkerValue = parse_marker_value(bytes, mut pos, end)?
+    let op: MarkerOp = parse_marker_op(bytes, mut pos, end)?
+    let rhs: MarkerValue = parse_marker_value(bytes, mut pos, end)?
+    .Expr(MarkerComparison { lhs: move lhs, op, rhs: move rhs })
+}
+
+/// Parses `marker_and = marker_atom ('and' marker_atom)*` (left-associative).
+priv fn parse_marker_and(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+    depth: u64,
+) -> MarkerTree fails { Pep508Error } {
+    let acc: MarkerTree = parse_marker_atom(bytes, mut pos, end, depth)?
+    while eat_marker_keyword(bytes, mut pos, end, "and") {
+        let rhs: MarkerTree = parse_marker_atom(bytes, mut pos, end, depth)?
+        acc = .And { left: move acc, right: move rhs }
+    }
+    acc
+}
+
+/// Parses `marker_or = marker_and ('or' marker_and)*` (left-associative).
+priv fn parse_marker_or(
+    bytes: [u8],
+    mut pos: u64,
+    end: u64,
+    depth: u64,
+) -> MarkerTree fails { Pep508Error } {
+    let acc: MarkerTree = parse_marker_and(bytes, mut pos, end, depth)?
+    while eat_marker_keyword(bytes, mut pos, end, "or") {
+        let rhs: MarkerTree = parse_marker_and(bytes, mut pos, end, depth)?
+        acc = .Or { left: move acc, right: move rhs }
+    }
+    acc
+}
+
+/// Parses a complete marker expression inside `bytes[raw_start..raw_end]`.
+priv fn parse_marker_bounds(
+    bytes: [u8],
+    raw_start: u64,
+    raw_end: u64,
+) -> MarkerTree fails { Pep508Error } {
+    let pos: u64 = raw_start
+    skip_marker_ws(bytes, mut pos, raw_end)
+    if pos >= raw_end {
+        fail Pep508Error {
+            kind: .InvalidMarkerValue,
+            span: Span.new(raw_start, raw_end),
+            message: "expected marker expression after ';'",
+        }
+    }
+    let tree: MarkerTree = parse_marker_or(bytes, mut pos, raw_end, 0u64)?
+    skip_marker_ws(bytes, mut pos, raw_end)
+    if pos < raw_end {
+        fail Pep508Error {
+            kind: .UnexpectedToken,
+            span: Span.new(pos, raw_end),
+            message: "unexpected trailing tokens in marker expression (expected 'and', 'or', or end of input)",
+        }
+    }
+    tree
+}
+
+/// Parses a standalone PEP 508 environment marker expression.
+pub fn MarkerTree.parse(input: str) -> MarkerTree fails { Pep508Error } {
+    let bytes: [u8] = input
+    parse_marker_bounds(bytes, 0u64, bytes.len())?
+}
+
+// ============================================================================
+// Version-aware PEP 508 Marker Evaluator
+// ============================================================================
+
+/// Evaluates `<env_ver> (in | not in) <rhs_str>` using whitespace-separated PEP 440 version
+/// tokens when all tokens are valid versions, falling back to substring match otherwise.
+priv fn eval_version_in(env_ver: Version, env_raw: str, rhs_str: str, negated: bool) -> bool {
+    let bytes: [u8] = rhs_str
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    let saw_token: bool = false
+    let all_versions: bool = true
+    let found_version: bool = false
+
+    while i < n {
+        while i < n && is_ascii_ws(bytes[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let tok_start: u64 = i
+        while i < n && !is_ascii_ws(bytes[i]) {
+            i += 1u64
+        }
+        saw_token = true
+        match try parse_version_pattern_bounds(bytes, tok_start, i, false) {
+            .Ok(pat) => {
+                if env_ver == pat.version {
+                    found_version = true
+                }
+            }
+            .Err(_) => {
+                all_versions = false
+                break
+            }
+        }
+    }
+
+    let matched: bool = if saw_token && all_versions {
+        found_version
+    } else {
+        rhs_str.contains(env_raw)
+    }
+    if negated { !matched } else { matched }
+}
+
+/// Evaluates `<env_ver> <op> <rhs_str>` using PEP 440 `VersionSpecifier` semantics.
+priv fn eval_version_vs_literal(
+    env_ver: Version,
+    env_raw: str,
+    op: MarkerOp,
+    rhs_str: str,
+) -> bool {
+    if op == .In {
+        return eval_version_in(env_ver, env_raw, rhs_str, false)
+    }
+    if op == .NotIn {
+        return eval_version_in(env_ver, env_raw, rhs_str, true)
+    }
+    if op == .ArbitraryEqual {
+        return eq_ignore_ascii_case(env_raw, rhs_str.trim())
+    }
+    let .Some(pep_op) = op.to_pep440_op() else {
+        return false
+    }
+    let .Ok(pat) = try VersionPattern.parse(rhs_str) else {
+        return false
+    }
+    let .Ok(spec) = try VersionSpecifier.from_pattern(pep_op, move pat) else {
+        return false
+    }
+    spec.contains(env_ver)
+}
+
+/// Evaluates `<lhs_str> <op> <env_ver>` (inverted operand order such as `"3.9" < python_version`).
+priv fn eval_literal_vs_version(
+    lhs_str: str,
+    op: MarkerOp,
+    env_ver: Version,
+    env_raw: str,
+) -> bool {
+    if op == .In {
+        return env_raw.contains(lhs_str)
+    }
+    if op == .NotIn {
+        return !env_raw.contains(lhs_str)
+    }
+    if op == .ArbitraryEqual {
+        return eq_ignore_ascii_case(lhs_str.trim(), env_raw)
+    }
+    if op == .TildeEqual {
+        // `'3.12.99' ~= python_full_version`: env version acts as the compatible-release bound.
+        let .Ok(cand) = try Version.parse(lhs_str) else {
+            return false
+        }
+        let .Ok(spec) = try VersionSpecifier.from_version(.TildeEqual, env_ver.clone()) else {
+            return false
+        }
+        return spec.contains(cand)
+    }
+    let flipped: MarkerOp = op.flip_ordered()
+    let .Some(pep_op) = flipped.to_pep440_op() else {
+        return false
+    }
+    let .Ok(lhs_ver) = try Version.parse(lhs_str) else {
+        return false
+    }
+    let .Ok(spec) = try VersionSpecifier.from_version(pep_op, move lhs_ver) else {
+        return false
+    }
+    spec.contains(env_ver)
+}
+
+/// Evaluates `<lhs_ver> <op> <rhs_ver>` when both sides are PEP 440 version variables.
+priv fn eval_version_vs_version(
+    lhs_ver: Version,
+    lhs_raw: str,
+    op: MarkerOp,
+    rhs_ver: Version,
+    rhs_raw: str,
+) -> bool {
+    if op == .In {
+        return rhs_raw.contains(lhs_raw)
+    }
+    if op == .NotIn {
+        return !rhs_raw.contains(lhs_raw)
+    }
+    if op == .ArbitraryEqual {
+        return eq_ignore_ascii_case(lhs_raw, rhs_raw)
+    }
+    let .Some(pep_op) = op.to_pep440_op() else {
+        return false
+    }
+    let .Ok(spec) = try VersionSpecifier.from_version(pep_op, rhs_ver.clone()) else {
+        return false
+    }
+    spec.contains(lhs_ver)
+}
+
+/// Evaluates string comparison `<lhs> <op> <rhs>` per PEP 508.
+priv fn eval_string_cmp(lhs: str, op: MarkerOp, rhs: str) -> bool {
+    match op {
+        .Equal | .ArbitraryEqual => lhs == rhs,
+        .NotEqual => lhs != rhs,
+        .LessThan => std.Ord.cmp(lhs, rhs) == .Less,
+        .LessThanEqual => std.Ord.cmp(lhs, rhs) != .Greater,
+        .GreaterThan => std.Ord.cmp(lhs, rhs) == .Greater,
+        .GreaterThanEqual => std.Ord.cmp(lhs, rhs) != .Less,
+        .In => rhs.contains(lhs),
+        .NotIn => !rhs.contains(lhs),
+        .TildeEqual => false,
+    }
+}
+
+/// Checks whether `target` matches any active extra in `extras` using PEP 503 normalization.
+priv fn extras_contains_normalized(extras: [str], target: str) -> bool {
+    let target_norm: Option<PackageName> = (try PackageName.parse(target)).ok()
+    for i in 0u64..extras.len() {
+        let active: str = extras[i]
+        match target_norm {
+            .Some(tn) => {
+                if (try PackageName.parse(active)) is .Ok(an) {
+                    if an == tn {
+                        return true
+                    }
+                } else if active == target {
+                    return true
+                }
+            }
+            .None => {
+                if active == target {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates an `extra` comparison (`extra <op> literal` or `literal <op> extra`).
+priv fn eval_extra_cmp(op: MarkerOp, target: str, extras: [str], extra_is_lhs: bool) -> bool {
+    match op {
+        .Equal | .ArbitraryEqual => extras_contains_normalized(extras, target),
+        .NotEqual => !extras_contains_normalized(extras, target),
+        .In => {
+            if extra_is_lhs {
+                for i in 0u64..extras.len() {
+                    if target.contains(extras[i]) {
+                        return true
+                    }
+                }
+                false
+            } else {
+                extras_contains_normalized(extras, target)
+            }
+        }
+        .NotIn => {
+            if extra_is_lhs {
+                for i in 0u64..extras.len() {
+                    if target.contains(extras[i]) {
+                        return false
+                    }
+                }
+                true
+            } else {
+                !extras_contains_normalized(extras, target)
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Resolves a `MarkerValue` to its string value in `env` (for string-mode comparisons).
+priv fn resolve_value_str(v: MarkerValue, env: MarkerEnvironment) -> view str {
+    match v {
+        .StringVar(k) => env.get_string(k),
+        .VersionVar(k) => env.get_version_str(k),
+        .Quoted(s) => s,
+        .Extra => "",
+    }
+}
+
+/// Evaluates a single atomic `MarkerComparison` against `env` and active `extras`.
+pub fn MarkerComparison.evaluate(
+    cmp: MarkerComparison,
+    env: MarkerEnvironment,
+    extras: [str],
+) -> bool {
+    match (cmp.lhs, cmp.rhs) {
+        (.VersionVar(lk), .Quoted(rs)) => {
+            eval_version_vs_literal(env.get_version(lk), env.get_version_str(lk), cmp.op, rs)
+        }
+        (.Quoted(ls), .VersionVar(rk)) => {
+            eval_literal_vs_version(ls, cmp.op, env.get_version(rk), env.get_version_str(rk))
+        }
+        (.VersionVar(lk), .VersionVar(rk)) => {
+            eval_version_vs_version(
+                env.get_version(lk),
+                env.get_version_str(lk),
+                cmp.op,
+                env.get_version(rk),
+                env.get_version_str(rk),
+            )
+        }
+        (.Extra, .Quoted(rs)) => eval_extra_cmp(cmp.op, rs, extras, true),
+        (.Quoted(ls), .Extra) => eval_extra_cmp(cmp.op, ls, extras, false),
+        (.Extra, .Extra) => cmp.op is .Equal | .ArbitraryEqual | .LessThanEqual | .GreaterThanEqual,
+        _ => {
+            let ls: view str = resolve_value_str(cmp.lhs, env)
+            let rs: view str = resolve_value_str(cmp.rhs, env)
+            eval_string_cmp(ls, cmp.op, rs)
+        }
+    }
+}
+
+/// Evaluates `tree` against `env` and active `extras` (e.g., `["dev", "security"]`).
+///
+/// - Version variables (`python_version`, `python_full_version`, `implementation_version`)
+///   are compared with PEP 440 version semantics (`"3.10" > "3.9"`).
+/// - String variables (`sys_platform`, `os_name`, `platform_*`, `implementation_name`)
+///   are compared lexicographically / by substring (`in`, `not in`).
+/// - `extra` comparisons normalize names per PEP 503.
+pub fn MarkerTree.evaluate(tree: MarkerTree, env: MarkerEnvironment, extras: [str]) -> bool {
+    match tree {
+        .Expr(cmp) => cmp.evaluate(env, extras),
+        .And { left, right } => left.evaluate(env, extras) && right.evaluate(env, extras),
+        .Or { left, right } => left.evaluate(env, extras) || right.evaluate(env, extras),
+    }
+}

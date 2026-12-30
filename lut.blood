@@ -1,0 +1,237 @@
+/// Branch-minimal ASCII classification helpers, case-insensitive prefix matching,
+/// and overflow-safe decimal parsing shared across PEP 503, PEP 440, and PEP 508 parsers.
+namespace pep440_pep508
+
+/// Returns true iff `b` is an ASCII digit `'0'..='9'`.
+@inline
+@overflow(wrap)
+priv fn is_ascii_digit(b: u8) -> bool {
+    (b - 48u8) <= 9u8
+}
+
+/// Returns true iff `b` is an ASCII letter `'A'..='Z'` or `'a'..='z'`.
+@inline
+@overflow(wrap)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    ((b | 32u8) - 97u8) <= 25u8
+}
+
+/// Returns true iff `b` is an ASCII letter or digit `[A-Za-z0-9]`.
+@inline
+@overflow(wrap)
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b)
+}
+
+/// Returns true iff `b` is a PEP 440 / PEP 503 separator (`.` or `-` or `_`).
+@inline
+priv fn is_pep_sep(b: u8) -> bool {
+    b == 46u8 || b == 45u8 || b == 95u8
+}
+
+/// Returns true iff `b` is ASCII whitespace (` `, `\t`, `\n`, `\r`, `\v`, `\f`).
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Returns true iff `b` is horizontal whitespace (` ` or `\t`).
+@inline
+priv fn is_hws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Returns true iff `b` is a version comparison operator byte (`<`, `=`, `>`, `~`, `!`).
+@inline
+priv fn is_op_char(b: u8) -> bool {
+    b == 60u8 || b == 61u8 || b == 62u8 || b == 126u8 || b == 33u8
+}
+
+/// Converts an ASCII uppercase byte `'A'..='Z'` to lowercase `'a'..='z'`; leaves other bytes unchanged.
+@inline
+@overflow(wrap)
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if (b - 65u8) <= 25u8 { b + 32u8 } else { b }
+}
+
+/// Returns true iff `haystack[pos..]` starts with `needle` ignoring ASCII case.
+@inline
+priv fn starts_with_ci(haystack: [u8], pos: u64, needle: [u8]) -> bool {
+    let nlen: u64 = needle.len()
+    if pos + nlen > haystack.len() {
+        return false
+    }
+    for i in 0u64..nlen {
+        if to_ascii_lower(haystack[pos + i]) != to_ascii_lower(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff byte slices `a` and `b` are equal ignoring ASCII case.
+@inline
+priv fn eq_ignore_ascii_case_bytes(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if to_ascii_lower(a[i]) != to_ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff strings `a` and `b` are equal ignoring ASCII case.
+@inline
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    eq_ignore_ascii_case_bytes(ab, bb)
+}
+
+/// Returns true iff `bytes[pos..]` starts with exact ASCII bytes `needle`.
+@inline
+priv fn starts_with_bytes(haystack: [u8], pos: u64, needle: [u8]) -> bool {
+    let nlen: u64 = needle.len()
+    if pos + nlen > haystack.len() {
+        return false
+    }
+    for i in 0u64..nlen {
+        if haystack[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `bytes[start..end]` equals `lit` exactly.
+@inline
+priv fn slice_eq_str(bytes: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let len: u64 = end - start
+    if len != lb.len() {
+        return false
+    }
+    for i in 0u64..len {
+        if bytes[start + i] != lb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Trims leading and trailing ASCII whitespace from `[start, end)` in `bytes`.
+@inline
+priv fn trim_ascii_bounds(bytes: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && is_ascii_ws(bytes[s]) {
+        s += 1u64
+    }
+    while e > s && is_ascii_ws(bytes[e - 1u64]) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+/// Parses an unsigned base-10 integer from ASCII digit slice `bytes[start..end]`, permitting
+/// leading zeros (`000123` -> `123`). Fails with `VersionErrorKind.NumberTooBig` if the value
+/// exceeds `max_val`.
+///
+/// Precondition: `start < end` and all bytes in `bytes[start..end]` are ASCII digits `'0'..='9'`.
+@inline
+@overflow(wrap)
+priv fn parse_u64_digits_bounded(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    max_val: u64,
+) -> u64 fails { VersionError } {
+    let i: u64 = start
+    // Skip leading zeros so arbitrarily many leading zeros never trigger spurious overflow.
+    while i < end && bytes[i] == 48u8 {
+        i += 1u64
+    }
+    if i == end {
+        return 0u64
+    }
+    let val: u64 = 0u64
+    let limit_div10: u64 = max_val / 10u64
+    let limit_mod10: u64 = max_val % 10u64
+    while i < end {
+        let d: u64 = (bytes[i] - 48u8).to_u64()
+        if val > limit_div10 || (val == limit_div10 && d > limit_mod10) {
+            fail VersionError { kind: .NumberTooBig, at: start }
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    val
+}
+
+/// Checks whether ASCII digits in `bytes[start..end]` represent an integer `<= max_val`
+/// with zero heap allocations.
+@inline
+@overflow(wrap)
+priv fn check_u64_digits_bounded(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    max_val: u64,
+) -> bool {
+    let i: u64 = start
+    while i < end && bytes[i] == 48u8 {
+        i += 1u64
+    }
+    if i == end {
+        return true
+    }
+    let val: u64 = 0u64
+    let limit_div10: u64 = max_val / 10u64
+    let limit_mod10: u64 = max_val % 10u64
+    while i < end {
+        let d: u64 = (bytes[i] - 48u8).to_u64()
+        if val > limit_div10 || (val == limit_div10 && d > limit_mod10) {
+            return false
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    true
+}
+
+/// Converts an ASCII byte slice `bytes[start..end]` into a lowercased `str`.
+/// Precondition: every byte in `bytes[start..end]` is valid 7-bit ASCII.
+priv fn slice_ascii_lower(bytes: [u8], start: u64, end: u64) -> str {
+    let out: str = ""
+    let len: u64 = end - start
+    if len > 23u64 {
+        std.text.reserve(mut out, len)
+    }
+    for i in start..end {
+        let b: u8 = to_ascii_lower(bytes[i])
+        if b < 128u8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Mixes a `u64` value into an FNV-1a 64-bit hash accumulator.
+@inline
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(std.hash.FNV_PRIME)
+}
+
+/// Mixes raw bytes into an FNV-1a 64-bit hash accumulator.
+@inline
+priv fn fnv_mix_bytes(h: u64, bytes: [u8]) -> u64 {
+    let acc: u64 = h
+    for i in 0u64..bytes.len() {
+        acc = (acc ^ bytes[i].to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    }
+    acc
+}

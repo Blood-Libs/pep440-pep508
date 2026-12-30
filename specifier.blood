@@ -1,0 +1,773 @@
+/// PEP 440 version specifiers (`~=`, `==`, `!=`, `<=`, `>=`, `<`, `>`, `===`) and
+/// comma-separated `VersionSpecifiers` sets with official pre-release exclusion semantics.
+namespace pep440_pep508
+
+/// One of the 8 PEP 440 comparison operators (splitting `==` and `!=` into exact vs wildcard `.*`).
+@derive(Copy, Eq, Hash)
+pub enum Operator {
+    /// `== 1.2.3` (version matching).
+    Equal,
+    /// `== 1.2.*` (prefix wildcard matching).
+    EqualStar,
+    /// `===` (arbitrary case-insensitive literal string equality).
+    ArbitraryEqual,
+    /// `!= 1.2.3` (version exclusion).
+    NotEqual,
+    /// `!= 1.2.*` (prefix wildcard exclusion).
+    NotEqualStar,
+    /// `~=` (compatible release; requires at least 2 release segments).
+    TildeEqual,
+    /// `<` (exclusive ordered comparison; excludes pre-releases of the bound unless bound is pre).
+    LessThan,
+    /// `<=` (inclusive ordered comparison).
+    LessThanEqual,
+    /// `>` (exclusive ordered comparison; excludes post-releases of the bound unless bound is post).
+    GreaterThan,
+    /// `>=` (inclusive ordered comparison).
+    GreaterThanEqual,
+}
+
+/// Numeric ordering rank of `Operator` for deterministic sorting.
+@inline
+priv fn Operator.rank(op: Operator) -> u64 {
+    match op {
+        .Equal => 0u64,
+        .EqualStar => 1u64,
+        .ArbitraryEqual => 2u64,
+        .NotEqual => 3u64,
+        .NotEqualStar => 4u64,
+        .TildeEqual => 5u64,
+        .LessThan => 6u64,
+        .LessThanEqual => 7u64,
+        .GreaterThan => 8u64,
+        .GreaterThanEqual => 9u64,
+    }
+}
+
+/// Returns true iff `op` allows a non-empty local version label in the specifier's version.
+@inline
+pub fn Operator.is_local_compatible(op: Operator) -> bool {
+    match op {
+        .Equal | .NotEqual | .ArbitraryEqual => true,
+        _ => false,
+    }
+}
+
+/// Returns true iff `op` is a prefix-wildcard operator (`== ...*` or `!= ...*`).
+@inline
+pub fn Operator.is_star(op: Operator) -> bool {
+    op is .EqualStar | .NotEqualStar
+}
+
+/// Converts `Equal`/`NotEqual` into their wildcard variants; returns `.None` for other operators.
+@inline
+priv fn Operator.to_star(op: Operator) -> Option<Operator> {
+    match op {
+        .Equal => .Some(.EqualStar),
+        .NotEqual => .Some(.NotEqualStar),
+        _ => .None,
+    }
+}
+
+/// Canonical textual symbol of `op` (note: wildcard operators render as `"=="` / `"!="`,
+/// with `.*` printed after the version).
+@inline
+pub fn Operator.as_str(op: Operator) -> str {
+    match op {
+        .Equal | .EqualStar => "==",
+        .ArbitraryEqual => "===",
+        .NotEqual | .NotEqualStar => "!=",
+        .TildeEqual => "~=",
+        .LessThan => "<",
+        .LessThanEqual => "<=",
+        .GreaterThan => ">",
+        .GreaterThanEqual => ">=",
+    }
+}
+
+impl std.Ord for Operator {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.rank(), b.rank())
+    }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Show for Operator {
+    @inline
+    fn show(op: Self, mut s: str) {
+        s.push(op.as_str())
+    }
+}
+
+/// Parses a base PEP 440 operator slice `bytes[start..end]`.
+priv fn parse_operator_bounds(bytes: [u8], start: u64, end: u64) -> Option<Operator> {
+    let len: u64 = end - start
+    if len == 1u64 {
+        let b0: u8 = bytes[start]
+        if b0 == 60u8 { return .Some(.LessThan) }
+        if b0 == 62u8 { return .Some(.GreaterThan) }
+        return .None
+    }
+    if len == 2u64 {
+        let b0: u8 = bytes[start]
+        let b1: u8 = bytes[start + 1u64]
+        if b1 != 61u8 { return .None }
+        if b0 == 61u8 { return .Some(.Equal) }
+        if b0 == 33u8 { return .Some(.NotEqual) }
+        if b0 == 126u8 { return .Some(.TildeEqual) }
+        if b0 == 60u8 { return .Some(.LessThanEqual) }
+        if b0 == 62u8 { return .Some(.GreaterThanEqual) }
+        return .None
+    }
+    if len == 3u64 {
+        if bytes[start] == 61u8 && bytes[start + 1u64] == 61u8 && bytes[start + 2u64] == 61u8 {
+            return .Some(.ArbitraryEqual)
+        }
+    }
+    .None
+}
+
+/// A single PEP 440 version specifier such as `>=1.19`, `==2.8.*`, `~=1.4.5`, or `===1.0-custom`.
+///
+/// For all PEP 440 operators other than `===`, `version` is `.Some(v)`.
+/// For `===` (`Operator.ArbitraryEqual`), `arbitrary` holds the exact trimmed operand text
+/// (and `version` is `.Some(v)` if that text also parses as a PEP 440 version, or `.None`
+/// for arbitrary non-PEP-440 strings like `=== foobar`).
+pub struct VersionSpecifier {
+    /// Comparison operator.
+    pub operator: Operator
+    /// Parsed PEP 440 version (always `.Some` for non-`===` operators).
+    pub version: Option<Version>
+    /// Raw trimmed string operand (used for `===` literal comparison; empty for non-`===`).
+    pub arbitrary: str
+}
+
+/// Builds a validated `VersionSpecifier` from an `Operator` and `VersionPattern`.
+pub fn VersionSpecifier.from_pattern(
+    operator: Operator,
+    move pattern: VersionPattern,
+) -> VersionSpecifier fails { SpecifierError } {
+    let op: Operator = if pattern.wildcard {
+        match operator.to_star() {
+            .Some(star_op) => star_op,
+            .None => fail SpecifierError {
+                kind: .WildcardNotPermitted,
+                span: Span.new(0u64, 0u64),
+            },
+        }
+    } else {
+        operator
+    }
+    VersionSpecifier.from_version(op, move pattern.version)?
+}
+
+/// Builds a validated `VersionSpecifier` from an `Operator` and `Version`.
+pub fn VersionSpecifier.from_version(
+    operator: Operator,
+    move version: Version,
+) -> VersionSpecifier fails { SpecifierError } {
+    if version.is_local() && !operator.is_local_compatible() {
+        fail SpecifierError {
+            kind: .LocalNotPermitted,
+            span: Span.new(0u64, 0u64),
+        }
+    }
+    if operator == .TildeEqual && version.release.len() < 2u64 {
+        fail SpecifierError {
+            kind: .CompatibleReleaseTooShort,
+            span: Span.new(0u64, 0u64),
+        }
+    }
+    let arb: str = if operator == .ArbitraryEqual { version.to_canonical() } else { "" }
+    VersionSpecifier {
+        operator,
+        version: .Some(move version),
+        arbitrary: arb,
+    }
+}
+
+/// Builds an arbitrary-equality (`===`) specifier against an arbitrary raw string.
+pub fn VersionSpecifier.arbitrary_equal(raw: str) -> VersionSpecifier {
+    let trimmed: str = raw.trim()
+    let parsed: Option<Version> = (try Version.parse(trimmed)).ok()
+    VersionSpecifier {
+        operator: .ArbitraryEqual,
+        version: move parsed,
+        arbitrary: trimmed,
+    }
+}
+
+/// Parses a single PEP 440 version specifier from `bytes[raw_start..raw_end]`, adjusting error
+/// spans to offsets inside the full parent buffer.
+priv fn parse_specifier_bounds(
+    bytes: [u8],
+    raw_start: u64,
+    raw_end: u64,
+) -> VersionSpecifier fails { SpecifierError } {
+    let (start, end): (u64, u64) = trim_ascii_bounds(bytes, raw_start, raw_end)
+    if start >= end {
+        fail SpecifierError {
+            kind: .EmptyClause,
+            span: Span.new(raw_start, raw_end),
+        }
+    }
+
+    let op_start: u64 = start
+    let i: u64 = start
+    while i < end && is_op_char(bytes[i]) {
+        i += 1u64
+    }
+    if i == op_start {
+        fail SpecifierError {
+            kind: .MissingOperator,
+            span: Span.new(raw_start, raw_end),
+        }
+    }
+    let .Some(base_op) = parse_operator_bounds(bytes, op_start, i) else {
+        fail SpecifierError {
+            kind: .InvalidOperator,
+            span: Span.new(op_start, i),
+        }
+    }
+
+    while i < end && is_ascii_ws(bytes[i]) {
+        i += 1u64
+    }
+    if i >= end {
+        fail SpecifierError {
+            kind: .MissingVersion,
+            span: Span.new(op_start, end),
+        }
+    }
+
+    // Read the non-whitespace version token and ensure no trailing junk follows.
+    let ver_start: u64 = i
+    while i < end && !is_ascii_ws(bytes[i]) {
+        i += 1u64
+    }
+    let ver_end: u64 = i
+    if ver_end < end {
+        fail SpecifierError {
+            kind: .TrailingChars,
+            span: Span.new(ver_end, end),
+        }
+    }
+
+    // PEP 440 arbitrary equality (`===`): operand is an arbitrary literal string (no PEP 440 requirement).
+    if base_op == .ArbitraryEqual {
+        let raw_text: str = std.text.from_utf8_slice(bytes[ver_start..ver_end]) catch {
+            std.Malformed { .. } => fail SpecifierError {
+                kind: .InvalidVersion {
+                    err: VersionError { kind: .UnexpectedTrailing, at: ver_start },
+                },
+                span: Span.new(ver_start, ver_end),
+            }
+        }
+        let parsed: Option<Version> = (try parse_version_pattern_bounds(bytes, ver_start, ver_end, false))
+            .ok()
+            .map { move pat => pat.version }
+        return VersionSpecifier {
+            operator: .ArbitraryEqual,
+            version: move parsed,
+            arbitrary: raw_text,
+        }
+    }
+
+    let pat: VersionPattern = parse_version_pattern_bounds(bytes, ver_start, ver_end, true) catch {
+        VersionError { kind, at } => fail SpecifierError {
+            kind: .InvalidVersion { err: VersionError { kind, at } },
+            span: Span.new(ver_start, ver_end),
+        }
+    }
+
+    let spec: VersionSpecifier = VersionSpecifier.from_pattern(base_op, move pat) catch {
+        SpecifierError { kind, .. } => fail SpecifierError {
+            kind,
+            span: Span.new(op_start, ver_end),
+        }
+    }
+    spec
+}
+
+/// Parses a single PEP 440 version specifier such as `>= 1.19`, `== 1.2.*`, `~= 1.4.5`, or `=== 1.0`.
+pub fn VersionSpecifier.parse(input: str) -> VersionSpecifier fails { SpecifierError } {
+    let bytes: [u8] = input
+    parse_specifier_bounds(bytes, 0u64, bytes.len())?
+}
+
+/// Returns true iff this specifier explicitly references a pre-release or dev version
+/// (and is not a `!=` / `!=.*` exclusion), per PEP 440 pre-release handling rules.
+@inline
+pub fn VersionSpecifier.mentions_prerelease(s: VersionSpecifier) -> bool {
+    if s.operator is .NotEqual | .NotEqualStar {
+        return false
+    }
+    match s.version {
+        .Some(v) => v.is_prerelease(),
+        .None => false,
+    }
+}
+
+/// Checks whether candidate release segments match `prefix` (first `prefix_len` segments of `spec_rel`),
+/// zero-padding `cand_rel` when shorter (e.g., candidate `2` == `2.0` does NOT match prefix `2.1`).
+@inline
+priv fn release_prefix_matches(spec_rel: [u64], prefix_len: u64, cand_rel: [u64]) -> bool {
+    let clen: u64 = cand_rel.len()
+    for i in 0u64..prefix_len {
+        let cv: u64 = if i < clen { cand_rel[i] } else { 0u64 }
+        if spec_rel[i] != cv {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates whether a candidate `Version` satisfies this single PEP 440 `VersionSpecifier`.
+///
+/// Implements all 8 official PEP 440 operators including:
+/// - Local version ignoring unless specifier includes a local segment (`==`, `!=`).
+/// - Zero-padded prefix matching for `== X.Y.*`, `!= X.Y.*`, and `~= X.Y`.
+/// - Exclusive `>V` excluding post-releases of `V` unless `V` is itself a post-release.
+/// - Exclusive `<V` excluding pre-releases of `V` unless `V` is itself a pre-release.
+/// - Arbitrary equality `===` performing case-insensitive literal string equality.
+pub fn VersionSpecifier.contains(spec: VersionSpecifier, cand: Version) -> bool {
+    if spec.operator == .ArbitraryEqual {
+        return eq_ignore_ascii_case(cand.to_canonical(), spec.arbitrary)
+    }
+    let .Some(this) = spec.version else {
+        return false
+    }
+
+    match spec.operator {
+        .Equal => {
+            if this.is_local() {
+                cand == this
+            } else {
+                Version.cmp_public(cand, this) == .Equal
+            }
+        }
+        .EqualStar => {
+            this.epoch == cand.epoch
+                && release_prefix_matches(
+                    this.release.view_of(),
+                    this.release.len(),
+                    cand.release.view_of(),
+                )
+        }
+        .NotEqual => {
+            if this.is_local() {
+                cand != this
+            } else {
+                Version.cmp_public(cand, this) != .Equal
+            }
+        }
+        .NotEqualStar => {
+            this.epoch != cand.epoch
+                || !release_prefix_matches(
+                    this.release.view_of(),
+                    this.release.len(),
+                    cand.release.view_of(),
+                )
+        }
+        .TildeEqual => {
+            // `~= V.N` is equivalent to `>= V.N, == V.*` where `V` drops the final release segment.
+            let rlen: u64 = this.release.len()
+            if rlen < 2u64 || this.epoch != cand.epoch {
+                return false
+            }
+            if !release_prefix_matches(this.release.view_of(), rlen - 1u64, cand.release.view_of()) {
+                return false
+            }
+            Version.cmp_public(cand, this) != .Less
+        }
+        .GreaterThanEqual => Version.cmp_public(cand, this) != .Less,
+        .LessThanEqual => Version.cmp_public(cand, this) != .Greater,
+        .GreaterThan => {
+            if cand.epoch > this.epoch {
+                return true
+            }
+            if cand.epoch < this.epoch {
+                return false
+            }
+            // PEP 440: `>V` must NOT match post-releases of `V` unless `V` is itself a post-release.
+            if !this.is_postrelease()
+                && cand.is_postrelease()
+                && without_post_and_dev_eq(cand, this)
+            {
+                return false
+            }
+            Version.cmp_public(cand, this) == .Greater
+        }
+        .LessThan => {
+            if cand.epoch < this.epoch {
+                return true
+            }
+            if cand.epoch > this.epoch {
+                return false
+            }
+            // PEP 440: `<V` must NOT match pre-releases of `V` unless `V` is itself a pre-release.
+            if !this.is_prerelease()
+                && cand.is_prerelease()
+                && cmp_against_earliest_dev(cand, this) != .Less
+            {
+                return false
+            }
+            Version.cmp_public(cand, this) == .Less
+        }
+        .ArbitraryEqual => eq_ignore_ascii_case(cand.to_canonical(), spec.arbitrary),
+    }
+}
+
+/// Evaluates this specifier against a raw candidate string.
+///
+/// For `===`, performs direct case-insensitive literal string comparison against `candidate.trim()`
+/// (allowing arbitrary non-PEP-440 strings like `"foobar"` and distinguishing `"1.0"` vs `"1.0.0"`).
+/// For all other operators, parses `candidate` as a PEP 440 `Version` (returning `false` if invalid).
+pub fn VersionSpecifier.contains_str(spec: VersionSpecifier, candidate: str) -> bool {
+    if spec.operator == .ArbitraryEqual {
+        return eq_ignore_ascii_case(candidate.trim(), spec.arbitrary)
+    }
+    let .Ok(v) = try Version.parse(candidate) else {
+        return false
+    }
+    spec.contains(v)
+}
+
+/// Appends the canonical formatting of `spec` onto `s` (e.g., `">=1.0"`, `"==1.2.*"`).
+pub fn VersionSpecifier.push_to(spec: VersionSpecifier, mut s: str) {
+    s.push(spec.operator.as_str())
+    if spec.operator == .ArbitraryEqual {
+        s.push(spec.arbitrary)
+        return
+    }
+    if spec.version is .Some(v) {
+        v.push_canonical(mut s)
+    }
+    if spec.operator.is_star() {
+        s.push(".*")
+    }
+}
+
+/// Returns the canonical formatted string of `spec`.
+pub fn VersionSpecifier.to_str(spec: VersionSpecifier) -> str {
+    let s: str = ""
+    spec.push_to(mut s)
+    s
+}
+
+impl std.Eq for VersionSpecifier {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.operator != b.operator {
+            return false
+        }
+        if a.operator == .ArbitraryEqual {
+            return a.arbitrary == b.arbitrary
+        }
+        match (a.version, b.version) {
+            (.Some(va), .Some(vb)) => {
+                // `~=` semantics depend on the exact release segment count (`~=2.2 != ~=2.2.0`).
+                if a.operator == .TildeEqual && va.release.len() != vb.release.len() {
+                    return false
+                }
+                va == vb
+            }
+            (.None, .None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std.Ord for VersionSpecifier {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let oc: Ordering = std.Ord.cmp(a.operator, b.operator)
+        if oc != .Equal { return oc }
+        if a.operator == .ArbitraryEqual {
+            return std.Ord.cmp(a.arbitrary, b.arbitrary)
+        }
+        match (a.version, b.version) {
+            (.Some(va), .Some(vb)) => {
+                let vc: Ordering = std.Ord.cmp(va, vb)
+                if vc != .Equal { return vc }
+                if a.operator == .TildeEqual {
+                    return std.Ord.cmp(va.release.len(), vb.release.len())
+                }
+                .Equal
+            }
+            (.None, .None) => .Equal,
+            (.None, .Some(_)) => .Less,
+            (.Some(_), .None) => .Greater,
+        }
+    }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Hash for VersionSpecifier {
+    fn hash(s: Self) -> u64 {
+        let h: u64 = fnv_mix_u64(std.hash.FNV_BASIS, s.operator.rank())
+        if s.operator == .ArbitraryEqual {
+            let b: [u8] = s.arbitrary
+            return fnv_mix_bytes(h, b)
+        }
+        if s.version is .Some(v) {
+            if s.operator == .TildeEqual {
+                h = fnv_mix_u64(h, v.release.len())
+            }
+            h = fnv_mix_u64(h, std.Hash.hash(v))
+        }
+        h
+    }
+}
+
+impl std.Show for VersionSpecifier {
+    @inline
+    fn show(spec: Self, mut s: str) {
+        spec.push_to(mut s)
+    }
+}
+
+/// A comma-separated conjunction (AND) of PEP 440 `VersionSpecifier` clauses
+/// (e.g., `>=1.0, !=1.3.4.*, <2.0`).
+pub struct VersionSpecifiers {
+    /// Ordered list of individual specifiers.
+    pub specifiers: Vec<VersionSpecifier>
+}
+
+/// Returns an empty `VersionSpecifiers` set (matches any non-prerelease version by default).
+@inline
+pub fn VersionSpecifiers.empty() -> VersionSpecifiers {
+    VersionSpecifiers { specifiers: [] }
+}
+
+/// Returns the number of clauses in `specs`.
+@inline
+pub fn VersionSpecifiers.len(specs: VersionSpecifiers) -> u64 {
+    specs.specifiers.len()
+}
+
+/// Returns true iff `specs` has no clauses.
+@inline
+pub fn VersionSpecifiers.is_empty(specs: VersionSpecifiers) -> bool {
+    specs.specifiers.is_empty()
+}
+
+/// Returns true iff at least one specifier in `specs` explicitly mentions a pre-release
+/// (which enables pre-release matching in `VersionSpecifiers.contains`).
+pub fn VersionSpecifiers.allows_prereleases(specs: VersionSpecifiers) -> bool {
+    for i in 0u64..specs.specifiers.len() {
+        if specs.specifiers[i].mentions_prerelease() {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates whether `ver` satisfies all clauses in `specs`, explicitly controlling whether
+/// pre-releases/dev-releases are permitted (`allow_pre`).
+pub fn VersionSpecifiers.contains_with_prereleases(
+    specs: VersionSpecifiers,
+    ver: Version,
+    allow_pre: bool,
+) -> bool {
+    if ver.is_prerelease() && !allow_pre {
+        return false
+    }
+    for i in 0u64..specs.specifiers.len() {
+        if !specs.specifiers[i].contains(ver) {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates whether `ver` satisfies all clauses in `specs`, applying the official PEP 440
+/// pre-release exclusion rule: pre-releases and dev-releases are excluded unless at least
+/// one clause in `specs` explicitly specifies a pre-release.
+pub fn VersionSpecifiers.contains(specs: VersionSpecifiers, ver: Version) -> bool {
+    specs.contains_with_prereleases(ver, specs.allows_prereleases())
+}
+
+/// Evaluates whether a raw candidate string satisfies all clauses in `specs`,
+/// handling arbitrary equality (`===`) literally while applying PEP 440 parsing and
+/// pre-release exclusion for semantic operators.
+pub fn VersionSpecifiers.contains_str(specs: VersionSpecifiers, candidate: str) -> bool {
+    let parsed: Option<Version> = (try Version.parse(candidate)).ok()
+    let allow_pre: bool = specs.allows_prereleases()
+    if parsed is .Some(ver) && ver.is_prerelease() && !allow_pre {
+        return false
+    }
+    if specs.specifiers.is_empty() {
+        return parsed.is_some()
+    }
+    for i in 0u64..specs.specifiers.len() {
+        let s: VersionSpecifier = specs.specifiers[i]
+        if s.operator == .ArbitraryEqual {
+            if !s.contains_str(candidate) {
+                return false
+            }
+        } else {
+            let .Some(ver) = parsed else {
+                return false
+            }
+            if !s.contains(ver) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns a copy of `specs` sorted deterministically by `(version, operator)`
+/// (canonical `uv-pep440` ordering so `>=1.4.4, <=1.4.4` and `<=1.4.4, >=1.4.4` match).
+pub fn VersionSpecifiers.sorted(specs: VersionSpecifiers) -> VersionSpecifiers {
+    let copy: Vec<VersionSpecifier> = specs.specifiers.clone()
+    copy.sort_by { a, b =>
+        match (a.version, b.version) {
+            (.Some(va), .Some(vb)) => {
+                let vc: Ordering = std.Ord.cmp(va, vb)
+                if vc != .Equal { vc } else { std.Ord.cmp(a.operator, b.operator) }
+            }
+            _ => std.Ord.cmp(a, b),
+        }
+    }
+    VersionSpecifiers { specifiers: move copy }
+}
+
+/// Filters `candidates` according to PEP 440: when `allow_pre` is `.None`, excludes pre-releases
+/// unless a specifier mentions a pre-release OR no final/post version matches (PEP 440 fallback).
+pub fn VersionSpecifiers.filter_versions(
+    specs: VersionSpecifiers,
+    candidates: [Version],
+    allow_pre: Option<bool>,
+) -> Vec<Version> {
+    let explicit_pre: bool = match allow_pre {
+        .Some(b) => b,
+        .None => specs.allows_prereleases(),
+    }
+    let out: Vec<Version> = []
+    for i in 0u64..candidates.len() {
+        if specs.contains_with_prereleases(candidates[i], explicit_pre) {
+            out.push(candidates[i].clone())
+        }
+    }
+    // PEP 440 fallback: if caller did not explicitly forbid pre-releases and no final/post
+    // candidate matched, accept matching pre-releases.
+    if out.is_empty() && allow_pre is .None && !explicit_pre {
+        for i in 0u64..candidates.len() {
+            if specs.contains_with_prereleases(candidates[i], true) {
+                out.push(candidates[i].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Parses a comma-separated list of PEP 440 version specifiers from `bytes[raw_start..raw_end]`.
+/// Supports empty input and a single trailing comma (e.g., `">=3.6, "`), rejecting empty clauses
+/// such as `","` or `">=3.6,,"`.
+priv fn parse_specifiers_bounds(
+    bytes: [u8],
+    raw_start: u64,
+    raw_end: u64,
+) -> VersionSpecifiers fails { SpecifierError } {
+    let (start, end): (u64, u64) = trim_ascii_bounds(bytes, raw_start, raw_end)
+    if start >= end {
+        return VersionSpecifiers.empty()
+    }
+
+    let list: Vec<VersionSpecifier> = []
+    let clause_start: u64 = raw_start
+    let i: u64 = raw_start
+    while i < raw_end {
+        if bytes[i] == 44u8 { // ','
+            let spec: VersionSpecifier = parse_specifier_bounds(bytes, clause_start, i)?
+            list.push(move spec)
+            clause_start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    // Trailing slice after the last comma (or the sole clause if no comma was seen).
+    let (tail_s, tail_e): (u64, u64) = trim_ascii_bounds(bytes, clause_start, raw_end)
+    if tail_s < tail_e {
+        let spec: VersionSpecifier = parse_specifier_bounds(bytes, clause_start, raw_end)?
+        list.push(move spec)
+    } else if list.is_empty() {
+        // Standalone comma with no specifiers, e.g. ",".
+        fail SpecifierError {
+            kind: .EmptyClause,
+            span: Span.new(raw_start, raw_end),
+        }
+    }
+
+    VersionSpecifiers { specifiers: move list }
+}
+
+/// Parses a comma-separated PEP 440 specifier set (e.g., `">=1.0, !=1.3.4.*, <2.0"`).
+pub fn VersionSpecifiers.parse(input: str) -> VersionSpecifiers fails { SpecifierError } {
+    let bytes: [u8] = input
+    parse_specifiers_bounds(bytes, 0u64, bytes.len())?
+}
+
+/// Appends the formatted specifier set onto `s` (separated by `", "`).
+pub fn VersionSpecifiers.push_to(specs: VersionSpecifiers, mut s: str) {
+    for i in 0u64..specs.specifiers.len() {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        specs.specifiers[i].push_to(mut s)
+    }
+}
+
+/// Formats `specs` compactly without spaces after commas (PEP 508 canonical requirement style).
+pub fn VersionSpecifiers.push_compact(specs: VersionSpecifiers, mut s: str) {
+    for i in 0u64..specs.specifiers.len() {
+        if i > 0u64 {
+            s.push_byte(',')
+        }
+        specs.specifiers[i].push_to(mut s)
+    }
+}
+
+/// Returns the formatted string representation of `specs`.
+pub fn VersionSpecifiers.to_str(specs: VersionSpecifiers) -> str {
+    let s: str = ""
+    specs.push_to(mut s)
+    s
+}
+
+impl std.Eq for VersionSpecifiers {
+    fn eq(a: Self, b: Self) -> bool {
+        let n: u64 = a.specifiers.len()
+        if n != b.specifiers.len() {
+            return false
+        }
+        for i in 0u64..n {
+            if a.specifiers[i] != b.specifiers[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Hash for VersionSpecifiers {
+    fn hash(s: Self) -> u64 {
+        let h: u64 = fnv_mix_u64(std.hash.FNV_BASIS, s.specifiers.len())
+        for i in 0u64..s.specifiers.len() {
+            h = fnv_mix_u64(h, std.Hash.hash(s.specifiers[i]))
+        }
+        h
+    }
+}
+
+impl std.Show for VersionSpecifiers {
+    @inline
+    fn show(specs: Self, mut s: str) {
+        specs.push_to(mut s)
+    }
+}

@@ -1,0 +1,9 @@
+/// Pure Blood Python PEP 440 (Versions & Specifiers), PEP 503 (Package Name Normalization),
+/// and PEP 508 (Dependency Specifiers & Environment Markers) toolkit.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "pep440_pep508"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

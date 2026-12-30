@@ -1,0 +1,246 @@
+/// Structured, span-annotated error types for PEP 503 names, PEP 440 versions/specifiers,
+/// PEP 508 dependency requirements, environment markers, and `requirements.txt` files.
+namespace pep440_pep508
+
+/// Half-open byte span `[start, end)` inside an input string.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    /// Starting byte offset (inclusive).
+    pub start: u64
+    /// Ending byte offset (exclusive).
+    pub end: u64
+}
+
+/// Construct a new `Span`.
+@inline
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Length of the span in bytes.
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Renders a single-line caret diagnostic underlining `span` inside `input`.
+pub fn format_span_diagnostic(message: str, input: str, span: Span) -> str {
+    if input.is_empty() {
+        return message.clone()
+    }
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let s: u64 = if span.start <= n { span.start } else { n }
+    let e: u64 = if span.end <= n { span.end } else { n }
+    let caret_count: u64 = if e > s { e - s } else { 1u64 }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        message.len() + n + s + caret_count + 4u64
+    )
+    out.push_str(message)
+    out.push_byte('\n')
+    out.push_str(input)
+    out.push_byte('\n')
+    for _ in 0u64..s {
+        out.push_byte(' ')
+    }
+    for _ in 0u64..caret_count {
+        out.push_byte('^')
+    }
+    out.to_str() catch { std.Malformed { .. } => message.clone() }
+}
+
+/// Specific reason a PEP 503 package or extra name failed validation.
+@derive(Copy, Eq, Hash, Show)
+pub enum NameErrorKind {
+    /// Input was empty.
+    Empty,
+    /// First character was not ASCII alphanumeric `[A-Za-z0-9]`.
+    InvalidStart { pub byte: u8 },
+    /// Interior character was not ASCII alphanumeric, `.`, `_`, or `-`.
+    InvalidChar { pub byte: u8 },
+    /// Final character was not ASCII alphanumeric `[A-Za-z0-9]`.
+    InvalidEnd { pub byte: u8 },
+}
+
+/// Error returned when parsing or normalizing a PEP 503 package or extra name.
+@derive(Copy, Eq, Hash, Show)
+pub struct NameError {
+    /// Specific validation failure kind.
+    pub kind: NameErrorKind
+    /// Byte offset where the failure occurred.
+    pub at: u64
+}
+
+/// Format a `NameError` as a human-readable diagnostic message.
+pub fn NameError.format(e: NameError) -> str {
+    match e.kind {
+        .Empty => "package name cannot be empty",
+        .InvalidStart { byte } => "package name must start with an ASCII letter or digit (found byte ${byte} at offset ${e.at})",
+        .InvalidChar { byte } => "invalid character in package name (byte ${byte} at offset ${e.at})",
+        .InvalidEnd { byte } => "package name must end with an ASCII letter or digit (found byte ${byte} at offset ${e.at})",
+    }
+}
+
+/// Specific reason a PEP 440 version or version pattern failed to parse.
+@derive(Copy, Eq, Hash, Show)
+pub enum VersionErrorKind {
+    /// Input was empty or whitespace-only.
+    Empty,
+    /// Expected a leading decimal number (epoch or first release segment).
+    NoLeadingNumber,
+    /// Epoch separator `!` was not followed by a release number.
+    NoLeadingReleaseNumber,
+    /// Numeric component overflowed `u64.MAX - 1` (or `u64.MAX` for local segments).
+    NumberTooBig,
+    /// Wildcard `.*` appeared when a verbatim `Version` was required.
+    WildcardNotAllowed,
+    /// Wildcard `.*` appeared before the end of a `VersionPattern`.
+    WildcardNotTrailing,
+    /// `+` or local separator was not followed by an ASCII alphanumeric segment.
+    EmptyLocalSegment { pub precursor: u8 },
+    /// Unexpected trailing characters after an otherwise complete version.
+    UnexpectedTrailing,
+}
+
+/// Error returned when parsing a PEP 440 `Version` or `VersionPattern`.
+@derive(Copy, Eq, Hash, Show)
+pub struct VersionError {
+    /// Specific parse failure kind.
+    pub kind: VersionErrorKind
+    /// Byte offset where the failure occurred.
+    pub at: u64
+}
+
+/// Format a `VersionError` as a human-readable diagnostic message.
+pub fn VersionError.format(e: VersionError) -> str {
+    match e.kind {
+        .Empty => "version string cannot be empty",
+        .NoLeadingNumber => "expected version to start with an ASCII digit at offset ${e.at}",
+        .NoLeadingReleaseNumber => "expected release number after epoch '!' at offset ${e.at}",
+        .NumberTooBig => "numeric version component overflows u64 limit at offset ${e.at}",
+        .WildcardNotAllowed => "wildcards ('.*') are not allowed in a version at offset ${e.at}",
+        .WildcardNotTrailing => "wildcard '.*' must appear at the end of a version pattern at offset ${e.at}",
+        .EmptyLocalSegment { precursor } => "expected ASCII alphanumeric local segment after byte ${precursor} at offset ${e.at}",
+        .UnexpectedTrailing => "unexpected trailing characters in version at offset ${e.at}",
+    }
+}
+
+/// Specific reason a PEP 440 version specifier or specifier set failed to parse or build.
+@derive(Copy, Eq, Hash, Show)
+pub enum SpecifierErrorKind {
+    /// No comparison operator found at the start of a specifier clause.
+    MissingOperator,
+    /// Unrecognized comparison operator (must be one of `~=`, `==`, `!=`, `<=`, `>=`, `<`, `>`, `===`).
+    InvalidOperator,
+    /// Operator was not followed by a version or version pattern.
+    MissingVersion,
+    /// Underlying PEP 440 version or pattern parse error.
+    InvalidVersion { pub err: VersionError },
+    /// Local version identifier used with an operator that forbids local versions.
+    LocalNotPermitted,
+    /// Wildcard `.*` used with an operator other than `==` or `!=`.
+    WildcardNotPermitted,
+    /// Compatible release operator `~=` requires at least 2 release segments.
+    CompatibleReleaseTooShort,
+    /// Unexpected trailing characters after the version in a specifier clause.
+    TrailingChars,
+    /// Empty clause between commas (e.g., `,` or `>=1.0,,`).
+    EmptyClause,
+}
+
+/// Error returned when parsing or constructing a PEP 440 `VersionSpecifier` or `VersionSpecifiers`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SpecifierError {
+    /// Specific specifier error kind.
+    pub kind: SpecifierErrorKind
+    /// Byte span in the original specifier string.
+    pub span: Span
+}
+
+/// Format a `SpecifierError` as a concise diagnostic message.
+pub fn SpecifierError.format(e: SpecifierError) -> str {
+    match e.kind {
+        .MissingOperator => "expected comparison operator (~=, ==, !=, <=, >=, <, >, ===)",
+        .InvalidOperator => "invalid comparison operator (must be one of ~=, ==, !=, <=, >=, <, >, ===)",
+        .MissingVersion => "expected version after comparison operator",
+        .InvalidVersion { err } => err.format(),
+        .LocalNotPermitted => "local version identifiers are not permitted with this operator",
+        .WildcardNotPermitted => "wildcard '.*' is only permitted with '==' and '!=' operators",
+        .CompatibleReleaseTooShort => "compatible release operator '~=' requires at least two release segments",
+        .TrailingChars => "unexpected trailing characters in version specifier",
+        .EmptyClause => "empty version specifier clause",
+    }
+}
+
+/// Format a `SpecifierError` with a caret underline against `input`.
+pub fn SpecifierError.format_with_source(e: SpecifierError, input: str) -> str {
+    format_span_diagnostic(e.format(), input, e.span)
+}
+
+/// Specific reason a PEP 508 requirement or environment marker failed to parse.
+@derive(Copy, Eq, Hash, Show)
+pub enum Pep508ErrorKind {
+    /// Input was empty or whitespace-only.
+    Empty,
+    /// Package name did not conform to PEP 503/508 syntax.
+    InvalidPackageName,
+    /// Extras bracket `[` was not closed with `]`.
+    UnclosedExtras,
+    /// Extra name or separator inside `[...]` was invalid.
+    InvalidExtra,
+    /// `@` was not followed by a URL.
+    MissingUrl,
+    /// Direct URL was malformed or missing a valid URI scheme.
+    InvalidUrl,
+    /// Parenthesized version specifier `(` was not closed with `)`.
+    UnclosedParen,
+    /// Version specifier list failed PEP 440 parsing.
+    InvalidSpecifier,
+    /// Missing marker comparison operator after a marker value.
+    MissingMarkerOperator,
+    /// Unrecognized marker comparison operator.
+    InvalidMarkerOperator,
+    /// Unknown marker variable or malformed marker operand.
+    InvalidMarkerValue,
+    /// Single- or double-quoted string literal in a marker was not terminated.
+    UnclosedQuote,
+    /// Parenthesized marker group `(` was not closed with `)`.
+    UnclosedMarkerParen,
+    /// Parenthesized marker nesting exceeded the safety limit (32 levels).
+    MarkerNestingTooDeep,
+    /// Unexpected token or trailing garbage in requirement or marker.
+    UnexpectedToken,
+    /// Requirement looks like a bare URL or filesystem path without `name @`.
+    UnsupportedUnnamedUrl,
+}
+
+/// Span-annotated error returned when parsing PEP 508 requirements or environment markers.
+@derive(Eq, Hash, Show)
+pub struct Pep508Error {
+    /// High-level error classification.
+    pub kind: Pep508ErrorKind
+    /// Byte span in the parsed string where the error occurred.
+    pub span: Span
+    /// Human-readable description of the error.
+    pub message: str
+}
+
+/// Format a `Pep508Error` with a caret underline against `input`.
+pub fn Pep508Error.format_with_source(e: Pep508Error, input: str) -> str {
+    format_span_diagnostic(e.message, input, e.span)
+}
+
+/// Error returned when parsing a `requirements.txt` document.
+@derive(Eq, Hash, Show)
+pub struct RequirementsTxtError {
+    /// 1-based line number where the failing requirement begins.
+    pub line: u64
+    /// Underlying PEP 508 requirement parse error.
+    pub err: Pep508Error
+}
+
+/// Format a `RequirementsTxtError` as a human-readable message.
+pub fn RequirementsTxtError.format(e: RequirementsTxtError) -> str {
+    "line ${e.line}: ${e.err.message}"
+}

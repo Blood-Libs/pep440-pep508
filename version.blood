@@ -1,0 +1,1073 @@
+/// PEP 440 version identifiers, version patterns, exact total ordering, canonical formatting,
+/// and zero-allocation validators (`is_valid_version`, `is_valid_version_pattern`).
+namespace pep440_pep508
+
+/// Maximum permitted value for non-local numeric components (`u64.MAX - 1`), ensuring
+/// downstream upper-bound arithmetic (`segment + 1`) never overflows (matching `uv-pep440`).
+priv const MAX_VERSION_NUMBER: u64 = 18446744073709551614u64
+
+/// Pre-release phase identifier in PEP 440 (`a` < `b` < `rc`).
+@derive(Copy, Eq, Hash)
+pub enum PrereleaseKind {
+    /// Alpha pre-release (`a` / `alpha`).
+    Alpha,
+    /// Beta pre-release (`b` / `beta`).
+    Beta,
+    /// Release candidate pre-release (`rc` / `c` / `pre` / `preview`).
+    Rc,
+}
+
+/// Numeric rank of `PrereleaseKind` (`Alpha=0`, `Beta=1`, `Rc=2`).
+@inline
+priv fn PrereleaseKind.rank(k: PrereleaseKind) -> u64 {
+    match k {
+        .Alpha => 0u64,
+        .Beta => 1u64,
+        .Rc => 2u64,
+    }
+}
+
+/// Canonical PEP 440 spelling of `PrereleaseKind` (`"a"`, `"b"`, or `"rc"`).
+@inline
+pub fn PrereleaseKind.as_str(k: PrereleaseKind) -> str {
+    match k {
+        .Alpha => "a",
+        .Beta => "b",
+        .Rc => "rc",
+    }
+}
+
+impl std.Ord for PrereleaseKind {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.rank(), b.rank())
+    }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Show for PrereleaseKind {
+    @inline
+    fn show(k: Self, mut s: str) {
+        s.push(k.as_str())
+    }
+}
+
+/// A PEP 440 pre-release modifier consisting of a phase (`Alpha`, `Beta`, `Rc`) and number.
+@derive(Copy, Eq, Hash)
+pub struct Prerelease {
+    /// Pre-release phase (`a`, `b`, or `rc`).
+    pub kind: PrereleaseKind
+    /// Non-negative pre-release number (defaults to `0` when omitted during parsing).
+    pub number: u64
+}
+
+/// Construct a new `Prerelease`.
+@inline
+pub fn Prerelease.new(kind: PrereleaseKind, number: u64) -> Prerelease {
+    Prerelease { kind, number }
+}
+
+impl std.Ord for Prerelease {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let kc: Ordering = std.Ord.cmp(a.kind, b.kind)
+        if kc != .Equal { return kc }
+        std.Ord.cmp(a.number, b.number)
+    }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Show for Prerelease {
+    @inline
+    fn show(p: Self, mut s: str) {
+        s.push(p.kind.as_str())
+        std.text.push_u64(mut s, p.number)
+    }
+}
+
+/// A single dot-separated segment of a PEP 440 local version identifier (`+local.1.abc`).
+///
+/// Per PEP 440, numeric segments (`Int`) always compare strictly greater than
+/// lexicographic string segments (`Str`).
+pub enum LocalSegment {
+    /// Case-folded lowercase ASCII alphanumeric segment containing at least one letter
+    /// (or an all-digit segment exceeding `u64.MAX`).
+    Str(str),
+    /// Numeric local segment parsed as an unsigned 64-bit integer.
+    Int(u64),
+}
+
+impl std.Eq for LocalSegment {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Int(x), .Int(y)) => x == y,
+            (.Str(x), .Str(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+impl std.Ord for LocalSegment {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match (a, b) {
+            (.Int(x), .Int(y)) => std.Ord.cmp(x, y),
+            (.Str(x), .Str(y)) => std.Ord.cmp(x, y),
+            (.Int(_), .Str(_)) => .Greater,
+            (.Str(_), .Int(_)) => .Less,
+        }
+    }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Hash for LocalSegment {
+    @inline
+    fn hash(seg: Self) -> u64 {
+        match seg {
+            .Str(s) => {
+                let b: [u8] = s
+                fnv_mix_bytes(fnv_mix_u64(std.hash.FNV_BASIS, 0u64), b)
+            }
+            .Int(n) => fnv_mix_u64(fnv_mix_u64(std.hash.FNV_BASIS, 1u64), n),
+        }
+    }
+}
+
+impl std.Show for LocalSegment {
+    @inline
+    fn show(seg: Self, mut s: str) {
+        match seg {
+            .Str(txt) => s.push(txt),
+            .Int(n) => std.text.push_u64(mut s, n),
+        }
+    }
+}
+
+/// A parsed PEP 440 version identifier (e.g., `1.2.3`, `1!2.0a1.post2.dev3+abc.4`).
+///
+/// `std.Eq`, `std.Ord`, and `std.Hash` implement the exact PEP 440 total ordering:
+/// - Trailing zeros in `release` are insignificant (`1.0 == 1.0.0`, equal hashes),
+///   while original segment length is preserved for canonical formatting and `~=` semantics.
+/// - Suffix ordering: `.devN < aN.devM < aN < aN.postP.devM < aN.postP < bN < rcN < final < final+local < .postP.devM < .postP`.
+pub struct Version {
+    /// Version epoch (defaults to `0`).
+    pub epoch: u64
+    /// Final release numeric segments (always non-empty for parsed versions).
+    pub release: Vec<u64>
+    /// Optional pre-release modifier (`aN`, `bN`, `rcN`).
+    pub pre: Option<Prerelease>
+    /// Optional post-release number (`.postN`).
+    pub post: Option<u64>
+    /// Optional developmental release number (`.devN`).
+    pub dev: Option<u64>
+    /// Optional local version segments (`+seg1.seg2`).
+    pub local: Vec<LocalSegment>
+}
+
+/// A PEP 440 version pattern appearing in version specifiers, optionally carrying a trailing `.*`.
+pub struct VersionPattern {
+    /// The underlying version prefix.
+    pub version: Version
+    /// Whether the pattern ended with a trailing `.*` wildcard.
+    pub wildcard: bool
+}
+
+impl std.Eq for VersionPattern {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        a.wildcard == b.wildcard && a.version == b.version
+    }
+}
+
+impl std.Show for VersionPattern {
+    fn show(p: Self, mut s: str) {
+        p.version.push_canonical(mut s)
+        if p.wildcard {
+            s.push(".*")
+        }
+    }
+}
+
+/// Constructs a final release `Version` from release segments (defaults to `[0]` if empty).
+pub fn Version.from_release(move release: Vec<u64>) -> Version {
+    let rel: Vec<u64> = if release.is_empty() { [0u64] } else { move release }
+    Version {
+        epoch: 0u64,
+        release: move rel,
+        pre: .None,
+        post: .None,
+        dev: .None,
+        local: [],
+    }
+}
+
+/// Constructs a 3-segment final release `Version` (`major.minor.patch`).
+@inline
+pub fn Version.new(major: u64, minor: u64, patch: u64) -> Version {
+    Version {
+        epoch: 0u64,
+        release: [major, minor, patch],
+        pre: .None,
+        post: .None,
+        dev: .None,
+        local: [],
+    }
+}
+
+/// Returns true iff `v` is a pre-release or developmental release (`pre` or `dev` present),
+/// matching PEP 440 and `packaging.version.Version.is_prerelease`.
+@inline
+pub fn Version.is_prerelease(v: Version) -> bool {
+    v.pre.is_some() || v.dev.is_some()
+}
+
+/// Returns true iff `v` carries a post-release segment.
+@inline
+pub fn Version.is_postrelease(v: Version) -> bool {
+    v.post.is_some()
+}
+
+/// Returns true iff `v` carries a developmental release segment.
+@inline
+pub fn Version.is_devrelease(v: Version) -> bool {
+    v.dev.is_some()
+}
+
+/// Returns true iff `v` carries a non-empty local version label.
+@inline
+pub fn Version.is_local(v: Version) -> bool {
+    !v.local.is_empty()
+}
+
+/// Returns true iff `v` is neither a pre-release nor a developmental release.
+@inline
+pub fn Version.is_stable(v: Version) -> bool {
+    !v.is_prerelease()
+}
+
+/// Returns a copy of `v` with any local version segments removed.
+pub fn Version.without_local(v: Version) -> Version {
+    Version {
+        epoch: v.epoch,
+        release: v.release.clone(),
+        pre: v.pre,
+        post: v.post,
+        dev: v.dev,
+        local: [],
+    }
+}
+
+/// Returns the base release of `v` (preserving `epoch` and `release`, clearing `pre`/`post`/`dev`/`local`).
+pub fn Version.base_version(v: Version) -> Version {
+    Version {
+        epoch: v.epoch,
+        release: v.release.clone(),
+        pre: .None,
+        post: .None,
+        dev: .None,
+        local: [],
+    }
+}
+
+/// Appends the canonical PEP 440 representation of `v` onto `s`.
+pub fn Version.push_canonical(v: Version, mut s: str) {
+    if v.epoch != 0u64 {
+        std.text.push_u64(mut s, v.epoch)
+        s.push_byte('!')
+    }
+    let rlen: u64 = v.release.len()
+    for i in 0u64..rlen {
+        if i > 0u64 {
+            s.push_byte('.')
+        }
+        std.text.push_u64(mut s, v.release[i])
+    }
+    if v.pre is .Some(p) {
+        s.push(p.kind.as_str())
+        std.text.push_u64(mut s, p.number)
+    }
+    if v.post is .Some(post_n) {
+        s.push(".post")
+        std.text.push_u64(mut s, post_n)
+    }
+    if v.dev is .Some(dev_n) {
+        s.push(".dev")
+        std.text.push_u64(mut s, dev_n)
+    }
+    let llen: u64 = v.local.len()
+    if llen > 0u64 {
+        s.push_byte('+')
+        for i in 0u64..llen {
+            if i > 0u64 {
+                s.push_byte('.')
+            }
+            match v.local[i] {
+                .Str(txt) => s.push(txt),
+                .Int(n) => std.text.push_u64(mut s, n),
+            }
+        }
+    }
+}
+
+/// Returns the canonical PEP 440 normalized string representation of `v`
+/// (e.g., `v01.02-alpha1` -> `"1.2a1"`, `0!1.0.2` -> `"1.0.2"`).
+pub fn Version.to_canonical(v: Version) -> str {
+    let s: str = ""
+    v.push_canonical(mut s)
+    s
+}
+
+/// Alias for `Version.to_canonical`.
+@inline
+pub fn Version.to_str(v: Version) -> str {
+    v.to_canonical()
+}
+
+/// Returns the public portion of `v` (canonical string without `+local`).
+pub fn Version.public_str(v: Version) -> str {
+    v.without_local().to_canonical()
+}
+
+/// Returns the canonical local label without leading `+`, or `.None` if `v` has no local segments.
+pub fn Version.local_str(v: Version) -> Option<str> {
+    let llen: u64 = v.local.len()
+    if llen == 0u64 {
+        return .None
+    }
+    let s: str = ""
+    for i in 0u64..llen {
+        if i > 0u64 {
+            s.push_byte('.')
+        }
+        match v.local[i] {
+            .Str(txt) => s.push(txt),
+            .Int(n) => std.text.push_u64(mut s, n),
+        }
+    }
+    .Some(s)
+}
+
+/// Matches a PEP 440 pre-release label at `bytes[pos..end]` (longest match first, ASCII CI).
+/// Returns `.Some((kind, next_pos))` or `.None`.
+@inline
+priv fn match_pre_label(bytes: [u8], pos: u64, end: u64) -> Option<(PrereleaseKind, u64)> {
+    if pos >= end {
+        return .None
+    }
+    let rem: u64 = end - pos
+    let c: u8 = to_ascii_lower(bytes[pos])
+    if c == 97u8 { // 'a'
+        if rem >= 5u64 && starts_with_ci(bytes, pos, "alpha") {
+            return .Some((.Alpha, pos + 5u64))
+        }
+        return .Some((.Alpha, pos + 1u64))
+    }
+    if c == 98u8 { // 'b'
+        if rem >= 4u64 && starts_with_ci(bytes, pos, "beta") {
+            return .Some((.Beta, pos + 4u64))
+        }
+        return .Some((.Beta, pos + 1u64))
+    }
+    if c == 99u8 { // 'c'
+        return .Some((.Rc, pos + 1u64))
+    }
+    if c == 112u8 { // 'p'
+        if rem >= 7u64 && starts_with_ci(bytes, pos, "preview") {
+            return .Some((.Rc, pos + 7u64))
+        }
+        if rem >= 3u64 && starts_with_ci(bytes, pos, "pre") {
+            return .Some((.Rc, pos + 3u64))
+        }
+        return .None
+    }
+    if c == 114u8 { // 'r'
+        if rem >= 2u64 && starts_with_ci(bytes, pos, "rc") {
+            return .Some((.Rc, pos + 2u64))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Matches a PEP 440 post-release label (`post`, `rev`, `r`) at `bytes[pos..end]`.
+/// Returns `.Some(next_pos)` or `.None`.
+@inline
+priv fn match_post_label(bytes: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos >= end {
+        return .None
+    }
+    let rem: u64 = end - pos
+    let c: u8 = to_ascii_lower(bytes[pos])
+    if c == 112u8 { // 'p'
+        if rem >= 4u64 && starts_with_ci(bytes, pos, "post") {
+            return .Some(pos + 4u64)
+        }
+        return .None
+    }
+    if c == 114u8 { // 'r'
+        if rem >= 3u64 && starts_with_ci(bytes, pos, "rev") {
+            return .Some(pos + 3u64)
+        }
+        return .Some(pos + 1u64)
+    }
+    .None
+}
+
+/// Matches `"dev"` (case-insensitive) at `bytes[pos..end]`.
+@inline
+priv fn match_dev_label(bytes: [u8], pos: u64, end: u64) -> Option<u64> {
+    if end - pos >= 3u64 && starts_with_ci(bytes, pos, "dev") {
+        return .Some(pos + 3u64)
+    }
+    .None
+}
+
+/// Scans contiguous ASCII digits starting at `pos` up to `end`, returning the end offset.
+@inline
+priv fn scan_digits(bytes: [u8], pos: u64, end: u64) -> u64 {
+    let i: u64 = pos
+    while i < end && is_ascii_digit(bytes[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// Core PEP 440 parser over `bytes[raw_start..raw_end]`, returning `VersionPattern`.
+priv fn parse_version_pattern_bounds(
+    bytes: [u8],
+    raw_start: u64,
+    raw_end: u64,
+    allow_wildcard: bool,
+) -> VersionPattern fails { VersionError } {
+    let (start, end): (u64, u64) = trim_ascii_bounds(bytes, raw_start, raw_end)
+    if start >= end {
+        fail VersionError { kind: .Empty, at: raw_start }
+    }
+
+    let i: u64 = start
+
+    // Optional leading 'v' or 'V'.
+    if bytes[i] == 118u8 || bytes[i] == 86u8 {
+        i += 1u64
+    }
+
+    // Leading number: either epoch (when followed by '!') or first release segment.
+    let d_end: u64 = scan_digits(bytes, i, end)
+    if d_end == i {
+        fail VersionError { kind: .NoLeadingNumber, at: i }
+    }
+    let first_num: u64 = parse_u64_digits_bounded(bytes, i, d_end, MAX_VERSION_NUMBER)?
+    i = d_end
+
+    let epoch: u64 = 0u64
+    let release: Vec<u64> = Vec.with_capacity<u64>(4u64)
+
+    if i < end && bytes[i] == 33u8 { // '!'
+        epoch = first_num
+        i += 1u64
+        let r0_end: u64 = scan_digits(bytes, i, end)
+        if r0_end == i {
+            fail VersionError { kind: .NoLeadingReleaseNumber, at: i }
+        }
+        let r0: u64 = parse_u64_digits_bounded(bytes, i, r0_end, MAX_VERSION_NUMBER)?
+        release.push(r0)
+        i = r0_end
+    } else {
+        release.push(first_num)
+    }
+
+    // Remaining `.N` release segments.
+    while i + 1u64 < end && bytes[i] == 46u8 && is_ascii_digit(bytes[i + 1u64]) {
+        i += 1u64
+        let seg_end: u64 = scan_digits(bytes, i, end)
+        let seg_val: u64 = parse_u64_digits_bounded(bytes, i, seg_end, MAX_VERSION_NUMBER)?
+        release.push(seg_val)
+        i = seg_end
+    }
+
+    // Fast exit for plain numeric release versions (the ~85% common case).
+    if i == end {
+        return VersionPattern {
+            version: Version {
+                epoch,
+                release: move release,
+                pre: .None,
+                post: .None,
+                dev: .None,
+                local: [],
+            },
+            wildcard: false,
+        }
+    }
+
+    // Optional trailing wildcard `.*` (only valid immediately after release segments).
+    if i + 1u64 < end && bytes[i] == 46u8 && bytes[i + 1u64] == 42u8 {
+        if !allow_wildcard {
+            fail VersionError { kind: .WildcardNotAllowed, at: i }
+        }
+        i += 2u64
+        if i < end {
+            fail VersionError { kind: .WildcardNotTrailing, at: i }
+        }
+        return VersionPattern {
+            version: Version {
+                epoch,
+                release: move release,
+                pre: .None,
+                post: .None,
+                dev: .None,
+                local: [],
+            },
+            wildcard: true,
+        }
+    }
+
+    // Optional pre-release: `[-_.]?(alpha|a|beta|b|preview|pre|rc|c)([-_.]?[0-9]+)?`
+    let pre: Option<Prerelease> = .None
+    if i < end {
+        let saved: u64 = i
+        if is_pep_sep(bytes[i]) {
+            i += 1u64
+        }
+        if match_pre_label(bytes, i, end) is .Some((kind, after_label)) {
+            i = after_label
+            let sep_saved: u64 = i
+            if i < end && is_pep_sep(bytes[i]) {
+                i += 1u64
+            }
+            let num_end: u64 = scan_digits(bytes, i, end)
+            let pre_num: u64 = if num_end > i {
+                let n: u64 = parse_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER)?
+                i = num_end
+                n
+            } else {
+                i = sep_saved
+                0u64
+            }
+            pre = .Some(Prerelease { kind, number: pre_num })
+        } else {
+            i = saved
+        }
+    }
+
+    // Optional post-release: implicit `-N` or explicit `[-_.]?(post|rev|r)([-_.]?[0-9]+)?`
+    let post: Option<u64> = .None
+    if i < end {
+        let saved: u64 = i
+        if i + 1u64 < end && bytes[i] == 45u8 && is_ascii_digit(bytes[i + 1u64]) {
+            i += 1u64
+            let num_end: u64 = scan_digits(bytes, i, end)
+            let post_num: u64 = parse_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER)?
+            i = num_end
+            post = .Some(post_num)
+        } else {
+            if is_pep_sep(bytes[i]) {
+                i += 1u64
+            }
+            if match_post_label(bytes, i, end) is .Some(after_label) {
+                i = after_label
+                let sep_saved: u64 = i
+                if i < end && is_pep_sep(bytes[i]) {
+                    i += 1u64
+                }
+                let num_end: u64 = scan_digits(bytes, i, end)
+                let post_num: u64 = if num_end > i {
+                    let n: u64 = parse_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER)?
+                    i = num_end
+                    n
+                } else {
+                    i = sep_saved
+                    0u64
+                }
+                post = .Some(post_num)
+            } else {
+                i = saved
+            }
+        }
+    }
+
+    // Optional dev-release: `[-_.]?dev([-_.]?[0-9]+)?`
+    let dev: Option<u64> = .None
+    if i < end {
+        let saved: u64 = i
+        if is_pep_sep(bytes[i]) {
+            i += 1u64
+        }
+        if match_dev_label(bytes, i, end) is .Some(after_label) {
+            i = after_label
+            let sep_saved: u64 = i
+            if i < end && is_pep_sep(bytes[i]) {
+                i += 1u64
+            }
+            let num_end: u64 = scan_digits(bytes, i, end)
+            let dev_num: u64 = if num_end > i {
+                let n: u64 = parse_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER)?
+                i = num_end
+                n
+            } else {
+                i = sep_saved
+                0u64
+            }
+            dev = .Some(dev_num)
+        } else {
+            i = saved
+        }
+    }
+
+    // Optional local version: `+[A-Za-z0-9]+([-_.][A-Za-z0-9]+)*`
+    let local: Vec<LocalSegment> = []
+    if i < end && bytes[i] == 43u8 { // '+'
+        let precursor: u8 = 43u8
+        i += 1u64
+        while true {
+            let seg_start: u64 = i
+            let all_digits: bool = true
+            while i < end && is_ascii_alnum(bytes[i]) {
+                if !is_ascii_digit(bytes[i]) {
+                    all_digits = false
+                }
+                i += 1u64
+            }
+            if i == seg_start {
+                fail VersionError { kind: .EmptyLocalSegment { precursor }, at: i }
+            }
+            if all_digits && check_u64_digits_bounded(bytes, seg_start, i, std.u64.MAX) {
+                let n: u64 = parse_u64_digits_bounded(bytes, seg_start, i, std.u64.MAX)?
+                local.push(.Int(n))
+            } else {
+                local.push(.Str(slice_ascii_lower(bytes, seg_start, i)))
+            }
+            if i < end && is_pep_sep(bytes[i]) {
+                precursor = bytes[i]
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    if i < end {
+        fail VersionError { kind: .UnexpectedTrailing, at: i }
+    }
+
+    VersionPattern {
+        version: Version {
+            epoch,
+            release: move release,
+            pre,
+            post,
+            dev,
+            local: move local,
+        },
+        wildcard: false,
+    }
+}
+
+/// Parses a PEP 440 version string (rejecting trailing `.*` wildcards).
+pub fn Version.parse(input: str) -> Version fails { VersionError } {
+    let bytes: [u8] = input
+    let pat: VersionPattern = parse_version_pattern_bounds(bytes, 0u64, bytes.len(), false)?
+    pat.version
+}
+
+/// Parses a PEP 440 version pattern string (permitting a trailing `.*` after release digits).
+pub fn VersionPattern.parse(input: str) -> VersionPattern fails { VersionError } {
+    let bytes: [u8] = input
+    parse_version_pattern_bounds(bytes, 0u64, bytes.len(), true)?
+}
+
+/// Zero-allocation byte-level validator shared by `is_valid_version` and `is_valid_version_pattern`.
+priv fn validate_version_bytes(bytes: [u8], allow_wildcard: bool) -> bool {
+    let (start, end): (u64, u64) = trim_ascii_bounds(bytes, 0u64, bytes.len())
+    if start >= end {
+        return false
+    }
+
+    let i: u64 = start
+    if bytes[i] == 118u8 || bytes[i] == 86u8 {
+        i += 1u64
+    }
+
+    let d_end: u64 = scan_digits(bytes, i, end)
+    if d_end == i || !check_u64_digits_bounded(bytes, i, d_end, MAX_VERSION_NUMBER) {
+        return false
+    }
+    i = d_end
+
+    if i < end && bytes[i] == 33u8 { // '!'
+        i += 1u64
+        let r0_end: u64 = scan_digits(bytes, i, end)
+        if r0_end == i || !check_u64_digits_bounded(bytes, i, r0_end, MAX_VERSION_NUMBER) {
+            return false
+        }
+        i = r0_end
+    }
+
+    while i + 1u64 < end && bytes[i] == 46u8 && is_ascii_digit(bytes[i + 1u64]) {
+        i += 1u64
+        let seg_end: u64 = scan_digits(bytes, i, end)
+        if !check_u64_digits_bounded(bytes, i, seg_end, MAX_VERSION_NUMBER) {
+            return false
+        }
+        i = seg_end
+    }
+
+    if i == end {
+        return true
+    }
+
+    if i + 1u64 < end && bytes[i] == 46u8 && bytes[i + 1u64] == 42u8 {
+        if !allow_wildcard {
+            return false
+        }
+        return i + 2u64 == end
+    }
+
+    // Optional pre-release.
+    if i < end {
+        let saved: u64 = i
+        if is_pep_sep(bytes[i]) {
+            i += 1u64
+        }
+        if match_pre_label(bytes, i, end) is .Some((_, after_label)) {
+            i = after_label
+            let sep_saved: u64 = i
+            if i < end && is_pep_sep(bytes[i]) {
+                i += 1u64
+            }
+            let num_end: u64 = scan_digits(bytes, i, end)
+            if num_end > i {
+                if !check_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER) {
+                    return false
+                }
+                i = num_end
+            } else {
+                i = sep_saved
+            }
+        } else {
+            i = saved
+        }
+    }
+
+    // Optional post-release.
+    if i < end {
+        let saved: u64 = i
+        if i + 1u64 < end && bytes[i] == 45u8 && is_ascii_digit(bytes[i + 1u64]) {
+            i += 1u64
+            let num_end: u64 = scan_digits(bytes, i, end)
+            if !check_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER) {
+                return false
+            }
+            i = num_end
+        } else {
+            if is_pep_sep(bytes[i]) {
+                i += 1u64
+            }
+            if match_post_label(bytes, i, end) is .Some(after_label) {
+                i = after_label
+                let sep_saved: u64 = i
+                if i < end && is_pep_sep(bytes[i]) {
+                    i += 1u64
+                }
+                let num_end: u64 = scan_digits(bytes, i, end)
+                if num_end > i {
+                    if !check_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER) {
+                        return false
+                    }
+                    i = num_end
+                } else {
+                    i = sep_saved
+                }
+            } else {
+                i = saved
+            }
+        }
+    }
+
+    // Optional dev-release.
+    if i < end {
+        let saved: u64 = i
+        if is_pep_sep(bytes[i]) {
+            i += 1u64
+        }
+        if match_dev_label(bytes, i, end) is .Some(after_label) {
+            i = after_label
+            let sep_saved: u64 = i
+            if i < end && is_pep_sep(bytes[i]) {
+                i += 1u64
+            }
+            let num_end: u64 = scan_digits(bytes, i, end)
+            if num_end > i {
+                if !check_u64_digits_bounded(bytes, i, num_end, MAX_VERSION_NUMBER) {
+                    return false
+                }
+                i = num_end
+            } else {
+                i = sep_saved
+            }
+        } else {
+            i = saved
+        }
+    }
+
+    // Optional local version.
+    if i < end && bytes[i] == 43u8 {
+        i += 1u64
+        while true {
+            let seg_start: u64 = i
+            while i < end && is_ascii_alnum(bytes[i]) {
+                i += 1u64
+            }
+            if i == seg_start {
+                return false
+            }
+            if i < end && is_pep_sep(bytes[i]) {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    i == end
+}
+
+/// Validates whether `input` is a valid PEP 440 version string with zero heap allocations
+/// (`@budget(max_heap_allocs: 0)`).
+pub fn is_valid_version(input: str) -> bool {
+    let bytes: [u8] = input
+    validate_version_bytes(bytes, false)
+}
+
+/// Validates whether `input` is a valid PEP 440 version pattern (allowing trailing `.*`)
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn is_valid_version_pattern(input: str) -> bool {
+    let bytes: [u8] = input
+    validate_version_bytes(bytes, true)
+}
+
+/// Compares two release segment slices with implicit trailing zero padding (`1.0 == 1.0.0`).
+@inline
+priv fn cmp_release(a: [u64], b: [u64]) -> Ordering {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let max_len: u64 = if alen > blen { alen } else { blen }
+    for i in 0u64..max_len {
+        let va: u64 = if i < alen { a[i] } else { 0u64 }
+        let vb: u64 = if i < blen { b[i] } else { 0u64 }
+        if va != vb {
+            return if va < vb { .Less } else { .Greater }
+        }
+    }
+    .Equal
+}
+
+/// Maps `(pre, post, dev)` into PEP 440's primary suffix stage:
+/// `1 = pure dev`, `2 = alpha`, `3 = beta`, `4 = rc`, `5 = final`, `6 = post`.
+@inline
+priv fn suffix_stage(pre: Option<Prerelease>, post: Option<u64>, dev: Option<u64>) -> u64 {
+    match pre {
+        .Some(p) => match p.kind {
+            .Alpha => 2u64,
+            .Beta => 3u64,
+            .Rc => 4u64,
+        },
+        .None => match post {
+            .Some(_) => 6u64,
+            .None => match dev {
+                .Some(_) => 1u64,
+                .None => 5u64,
+            },
+        },
+    }
+}
+
+/// Compares `Option<u64>` for post-releases where `.None < .Some(0) < .Some(1)`.
+@inline
+priv fn cmp_post_opt(a: Option<u64>, b: Option<u64>) -> Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Less,
+        (.Some(_), .None) => .Greater,
+        (.Some(x), .Some(y)) => std.Ord.cmp(x, y),
+    }
+}
+
+/// Compares `Option<u64>` for dev-releases attached to pre/post releases where
+/// `.Some(0) < .Some(1) < ... < .None` (an absent dev suffix sorts AFTER any `.devN`).
+@inline
+priv fn cmp_dev_opt_none_greatest(a: Option<u64>, b: Option<u64>) -> Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Greater,
+        (.Some(_), .None) => .Less,
+        (.Some(x), .Some(y)) => std.Ord.cmp(x, y),
+    }
+}
+
+/// Compares two `LocalSegment` sequences per PEP 440 (element-wise, longer prefix > shorter).
+priv fn cmp_local(a: [LocalSegment], b: [LocalSegment]) -> Ordering {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let min_len: u64 = if alen < blen { alen } else { blen }
+    for i in 0u64..min_len {
+        let c: Ordering = std.Ord.cmp(a[i], b[i])
+        if c != .Equal {
+            return c
+        }
+    }
+    std.Ord.cmp(alen, blen)
+}
+
+/// Compares `a` and `b` using custom `post`/`dev` overrides for `a`, ignoring local when
+/// `compare_local` is false. Used by `Version.cmp` and exclusive `>` specifier logic.
+priv fn cmp_version_core(
+    a: Version,
+    a_post: Option<u64>,
+    a_dev: Option<u64>,
+    b: Version,
+    compare_local: bool,
+) -> Ordering {
+    if a.epoch != b.epoch {
+        return if a.epoch < b.epoch { .Less } else { .Greater }
+    }
+    let rc: Ordering = cmp_release(a.release.view_of(), b.release.view_of())
+    if rc != .Equal {
+        return rc
+    }
+
+    let sa: u64 = suffix_stage(a.pre, a_post, a_dev)
+    let sb: u64 = suffix_stage(b.pre, b.post, b.dev)
+    if sa != sb {
+        return if sa < sb { .Less } else { .Greater }
+    }
+
+    if sa == 1u64 {
+        // Both are pure dev releases (pre=None, post=None, dev=Some).
+        let da: u64 = a_dev ?? 0u64
+        let db: u64 = b.dev ?? 0u64
+        if da != db {
+            return if da < db { .Less } else { .Greater }
+        }
+    } else if sa >= 2u64 && sa <= 4u64 {
+        // Both are pre-releases of the same kind (Alpha, Beta, or Rc).
+        let pa: u64 = match a.pre { .Some(p) => p.number, .None => 0u64 }
+        let pb: u64 = match b.pre { .Some(p) => p.number, .None => 0u64 }
+        if pa != pb {
+            return if pa < pb { .Less } else { .Greater }
+        }
+        let pc: Ordering = cmp_post_opt(a_post, b.post)
+        if pc != .Equal {
+            return pc
+        }
+        let dc: Ordering = cmp_dev_opt_none_greatest(a_dev, b.dev)
+        if dc != .Equal {
+            return dc
+        }
+    } else if sa == 6u64 {
+        // Both are post-releases of the final release.
+        let pc: Ordering = cmp_post_opt(a_post, b.post)
+        if pc != .Equal {
+            return pc
+        }
+        let dc: Ordering = cmp_dev_opt_none_greatest(a_dev, b.dev)
+        if dc != .Equal {
+            return dc
+        }
+    }
+
+    if compare_local {
+        cmp_local(a.local.view_of(), b.local.view_of())
+    } else {
+        .Equal
+    }
+}
+
+/// Returns true iff `cand` with its `post` and `dev` components stripped equals `bound`
+/// (ignoring local version segments). Used by PEP 440 exclusive `>` matching.
+@inline
+priv fn without_post_and_dev_eq(cand: Version, bound: Version) -> bool {
+    cmp_version_core(cand, .None, .None, bound, false) == .Equal
+}
+
+/// Compares `cand` (ignoring local) against `bound` with `dev` set to `Some(0)` (ignoring local).
+/// Used by PEP 440 exclusive `<` matching (`<V` excludes pre-releases of `V`).
+@inline
+priv fn cmp_against_earliest_dev(cand: Version, bound: Version) -> Ordering {
+    let rev: Ordering = cmp_version_core(bound, bound.post, .Some(0u64), cand, false)
+    match rev {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+/// Compares two versions ignoring their local version identifiers.
+@inline
+pub fn Version.cmp_public(a: Version, b: Version) -> Ordering {
+    cmp_version_core(a, a.post, a.dev, b, false)
+}
+
+impl std.Ord for Version {
+    @inline
+    fn cmp(a: Self, b: Self) -> Ordering {
+        cmp_version_core(a, a.post, a.dev, b, true)
+    }
+
+    @inline
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Eq for Version {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        std.Ord.cmp(a, b) == .Equal
+    }
+}
+
+impl std.Hash for Version {
+    fn hash(v: Self) -> u64 {
+        let h: u64 = fnv_mix_u64(std.hash.FNV_BASIS, v.epoch)
+        // Trim trailing zeros from release so `1.0` and `1.0.0` hash identically.
+        let rlen: u64 = v.release.len()
+        while rlen > 0u64 && v.release[rlen - 1u64] == 0u64 {
+            rlen -= 1u64
+        }
+        h = fnv_mix_u64(h, rlen)
+        for i in 0u64..rlen {
+            h = fnv_mix_u64(h, v.release[i])
+        }
+        h = match v.pre {
+            .None => fnv_mix_u64(h, 0u64),
+            .Some(p) => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h, 1u64), p.kind.rank()), p.number),
+        }
+        h = match v.post {
+            .None => fnv_mix_u64(h, 0u64),
+            .Some(n) => fnv_mix_u64(fnv_mix_u64(h, 1u64), n),
+        }
+        h = match v.dev {
+            .None => fnv_mix_u64(h, 0u64),
+            .Some(n) => fnv_mix_u64(fnv_mix_u64(h, 1u64), n),
+        }
+        let llen: u64 = v.local.len()
+        h = fnv_mix_u64(h, llen)
+        for i in 0u64..llen {
+            h = fnv_mix_u64(h, std.Hash.hash(v.local[i]))
+        }
+        h
+    }
+}
+
+impl std.Show for Version {
+    @inline
+    fn show(v: Self, mut s: str) {
+        v.push_canonical(mut s)
+    }
+}
