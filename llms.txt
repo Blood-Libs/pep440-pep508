@@ -1,0 +1,28 @@
+# pep440-pep508 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Python PEP 440 version/specifier ordering & matching and PEP 508 dependency requirements + environment marker evaluator
+
+- Version: v0.1.0
+- Package name: pep440_pep508
+- Install: `blood pkg add github:Blood-Libs/pep440-pep508@v0.1.0 --name pep440_pep508`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/pep440-pep508
+- Docs: https://blood-libs.github.io/pep440-pep508/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.475 ms vs Rust 2.857 ms (6.02x Rust/Blood)
+- WASM32: Blood 0.907 ms vs Rust 3.778 ms
+- Native ELF: Blood 234.5 KiB vs Rust 2081.4 KiB (-89%)
+- Peak RSS: Blood 1864 KiB vs Rust 3640 KiB (-49%)
+
+## Modules (7 source files, 5845 LOC, 6 pub fn)
+- `error.blood` (246 LOC, 1 pub fn, 10 pub types)
+- `lut.blood` (237 LOC, 0 pub fn, 0 pub types)
+- `marker.blood` (1132 LOC, 0 pub fn, 8 pub types)
+- `name.blood` (155 LOC, 2 pub fn, 1 pub types)
+- `requirement.blood` (657 LOC, 1 pub fn, 2 pub types)
+- `specifier.blood` (773 LOC, 0 pub fn, 3 pub types)
+- `version.blood` (1073 LOC, 2 pub fn, 5 pub types)
